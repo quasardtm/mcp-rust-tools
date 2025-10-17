@@ -3,6 +3,7 @@
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use crate::{Error, Result};
 
@@ -54,7 +55,7 @@ impl AnalyzerConfig {
         self.launcher.validate()?;
         let resolved_toolchain = self
             .toolchain
-            .resolve_from_workspace(&self.workspace_root)?;
+            .resolve(&self.workspace_root, &self.launcher)?;
         self.toolchain = resolved_toolchain;
         Ok(self)
     }
@@ -75,40 +76,39 @@ impl ToolchainConfig {
         self.channel.as_deref().unwrap_or("stable")
     }
 
-    /// ワークスペースの `rust-toolchain.toml` を参照して不足情報を補完する。
-    pub fn resolve_from_workspace(self, workspace_root: &Path) -> Result<Self> {
-        let mut config = self;
-        let need_channel = config.channel.is_none();
-        let need_component_check = config.ensure_rust_analyzer;
+    /// rustup / rust-toolchain.toml を用いて不足情報を補完する。
+    pub fn resolve(self, workspace_root: &Path, launcher: &LauncherConfig) -> Result<Self> {
+        match launcher.strategy() {
+            LaunchStrategy::Rustup { command_path } => {
+                resolve_with_rustup(self, workspace_root, command_path)
+            }
+            LaunchStrategy::Direct { .. } => self.resolve_from_toolchain_file(workspace_root),
+        }
+    }
 
-        if !need_channel && !need_component_check {
-            return Ok(config);
+    fn resolve_from_toolchain_file(mut self, workspace_root: &Path) -> Result<Self> {
+        let need_channel = self.channel.is_none();
+        if !need_channel {
+            return Ok(self);
         }
 
         let spec = match RustToolchainSpec::load(workspace_root)? {
             Some(spec) => spec,
             None => {
-                if need_channel {
-                    config.channel.get_or_insert_with(|| "stable".to_string());
-                }
-                return Ok(config);
+                self.channel.get_or_insert_with(|| "stable".to_string());
+                return Ok(self);
             }
         };
 
-        if need_channel {
-            let channel = spec.channel.as_deref().ok_or_else(|| {
-                Error::Config("rust-toolchain.toml に channel が見つかりません".into())
-            })?;
-            config.channel = Some(channel.to_string());
-        }
-
-        if need_component_check && !spec.contains_component("rust-analyzer") {
+        if let Some(channel) = spec.channel {
+            self.channel = Some(channel);
+        } else {
             return Err(Error::Config(
-                "`rust-toolchain.toml` の components に rust-analyzer が含まれていません".into(),
+                "rust-toolchain.toml に channel が見つかりません".into(),
             ));
         }
 
-        Ok(config)
+        Ok(self)
     }
 }
 
@@ -234,6 +234,116 @@ fn validate_command_path(path: &Path, require_executable: bool) -> Result<()> {
 
 fn command_requires_fs_check(path: &Path) -> bool {
     path.components().count() > 1
+}
+
+fn resolve_with_rustup(
+    mut config: ToolchainConfig,
+    workspace_root: &Path,
+    command_path: &Path,
+) -> Result<ToolchainConfig> {
+    let working_dir = workspace_root.to_path_buf();
+    let mut rustup_error = None;
+    match query_active_toolchain(command_path, &working_dir) {
+        Ok(toolchain) => {
+            config.channel = Some(toolchain);
+        }
+        Err(err) => {
+            rustup_error = Some(err);
+            config = config.resolve_from_toolchain_file(workspace_root)?;
+        }
+    }
+
+    if config.ensure_rust_analyzer
+        && let Err(err) = query_rust_analyzer_path(command_path, &working_dir)
+    {
+        return Err(Error::Config(format!(
+            "rustup which rust-analyzer の実行に失敗しました: {err}"
+        )));
+    }
+
+    if config.channel.is_none() {
+        if let Some(err) = rustup_error {
+            return Err(err);
+        }
+        return Err(Error::Config(
+            "使用する toolchain を特定できませんでした".into(),
+        ));
+    }
+
+    Ok(config)
+}
+
+fn query_active_toolchain(command_path: &Path, working_dir: &Path) -> Result<String> {
+    let output = Command::new(command_path)
+        .arg("show")
+        .arg("active-toolchain")
+        .current_dir(working_dir)
+        .output()
+        .map_err(|err| {
+            Error::Config(format!(
+                "`rustup show active-toolchain` の実行に失敗しました: {err}"
+            ))
+        })?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(Error::Config(format!(
+            "`rustup show active-toolchain` が失敗しました: {stderr}"
+        )));
+    }
+    let stdout = String::from_utf8(output.stdout).map_err(|err| {
+        Error::Config(format!(
+            "`rustup show active-toolchain` の出力が UTF-8 ではありません: {err}"
+        ))
+    })?;
+    stdout
+        .lines()
+        .find_map(|line| {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                trimmed
+                    .split_whitespace()
+                    .next()
+                    .map(|token| token.to_string())
+            }
+        })
+        .ok_or_else(|| {
+            Error::Config(
+                "`rustup show active-toolchain` の出力から toolchain を解析できませんでした".into(),
+            )
+        })
+}
+
+fn query_rust_analyzer_path(command_path: &Path, working_dir: &Path) -> Result<PathBuf> {
+    let output = Command::new(command_path)
+        .arg("which")
+        .arg("rust-analyzer")
+        .current_dir(working_dir)
+        .output()
+        .map_err(|err| {
+            Error::Config(format!(
+                "`rustup which rust-analyzer` の実行に失敗しました: {err}"
+            ))
+        })?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(Error::Config(format!(
+            "`rustup which rust-analyzer` が失敗しました: {stderr}"
+        )));
+    }
+    let stdout = String::from_utf8(output.stdout).map_err(|err| {
+        Error::Config(format!(
+            "`rustup which rust-analyzer` の出力が UTF-8 ではありません: {err}"
+        ))
+    })?;
+    let path = stdout.trim();
+    if path.is_empty() {
+        return Err(Error::Config(
+            "`rustup which rust-analyzer` の出力が空でした".into(),
+        ));
+    }
+    Ok(PathBuf::from(path))
 }
 
 fn resolve_environment_from_env() -> Result<ExecutionEnvironment> {
@@ -377,7 +487,6 @@ fn is_executable(path: &Path) -> bool {
 #[derive(Debug, Default)]
 struct RustToolchainSpec {
     channel: Option<String>,
-    components: Vec<String>,
 }
 
 impl RustToolchainSpec {
@@ -402,7 +511,6 @@ impl RustToolchainSpec {
             toml::Value::Table(table) => Ok(Some(Self::from_table(table))),
             toml::Value::String(channel) => Ok(Some(Self {
                 channel: Some(channel.trim().to_string()),
-                ..Default::default()
             })),
             _ => Err(Error::Config(
                 "rust-toolchain.toml の toolchain セクションの形式が不正です".into(),
@@ -415,25 +523,7 @@ impl RustToolchainSpec {
             .get("channel")
             .and_then(|v| v.as_str())
             .map(|s| s.trim().to_string());
-        let components = table
-            .get("components")
-            .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|item| item.as_str().map(|s| s.trim().to_string()))
-                    .collect()
-            })
-            .unwrap_or_default();
-        Self {
-            channel,
-            components,
-        }
-    }
-
-    fn contains_component(&self, name: &str) -> bool {
-        self.components
-            .iter()
-            .any(|component| component.eq_ignore_ascii_case(name))
+        Self { channel }
     }
 }
 
@@ -452,7 +542,7 @@ mod tests {
     }
 
     #[test]
-    fn resolve_reads_channel_and_validates_component() {
+    fn resolve_reads_channel_from_toolchain_file() {
         let temp = TempDir::new().expect("tempdir");
         write_toolchain(
             temp.path(),
@@ -466,32 +556,9 @@ components = ["rust-analyzer", "clippy"]
             ensure_rust_analyzer: true,
         };
         let resolved = config
-            .resolve_from_workspace(temp.path())
+            .resolve_from_toolchain_file(temp.path())
             .expect("resolve config");
         assert_eq!(resolved.channel.as_deref(), Some("nightly-2025-01-01"));
-    }
-
-    #[test]
-    fn resolve_errors_when_component_missing() {
-        let temp = TempDir::new().expect("tempdir");
-        write_toolchain(
-            temp.path(),
-            r#"[toolchain]
-channel = "stable"
-components = ["rustfmt"]
-"#,
-        );
-        let config = ToolchainConfig {
-            channel: None,
-            ensure_rust_analyzer: true,
-        };
-        let err = config
-            .resolve_from_workspace(temp.path())
-            .expect_err("missing component should error");
-        assert!(
-            matches!(err, Error::Config(ref message) if message.contains("rust-analyzer")),
-            "unexpected error: {err}"
-        );
     }
 
     #[test]
@@ -502,7 +569,7 @@ components = ["rustfmt"]
             ensure_rust_analyzer: false,
         };
         let resolved = config
-            .resolve_from_workspace(temp.path())
+            .resolve_from_toolchain_file(temp.path())
             .expect("resolve without toolchain file");
         assert_eq!(resolved.channel_or_default(), "stable");
     }
@@ -515,7 +582,7 @@ components = ["rustfmt"]
             ensure_rust_analyzer: true,
         };
         let resolved = config
-            .resolve_from_workspace(temp.path())
+            .resolve_from_toolchain_file(temp.path())
             .expect("resolve without toolchain file even when ensure flag is set");
         assert_eq!(resolved.channel_or_default(), "stable");
         assert!(resolved.ensure_rust_analyzer);

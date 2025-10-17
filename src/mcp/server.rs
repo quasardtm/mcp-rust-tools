@@ -153,14 +153,17 @@ impl McpServer {
             )
         })?;
         let analyzer = self.analyzer.lock().await;
-        let hover: Hover = analyzer
+        let hover: Option<Hover> = analyzer
             .request("textDocument/hover", raw)
             .await
             .map_err(|err| McpError::internal_error(err.to_string(), None))?;
-        let content = match hover.contents {
-            HoverContents::Markup(markup) => Content::text(markup.value),
-            HoverContents::String(text) => Content::text(text),
-            HoverContents::Strings(list) => Content::text(list.join("\n")),
+        let content = match hover {
+            Some(hover) => match hover.contents {
+                HoverContents::Markup(markup) => Content::text(markup.value),
+                HoverContents::String(text) => Content::text(text),
+                HoverContents::Strings(list) => Content::text(list.join("\n")),
+            },
+            None => Content::text("hover 情報は取得できませんでした"),
         };
         Ok(CallToolResult::success(vec![content]))
     }

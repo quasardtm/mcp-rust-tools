@@ -147,18 +147,42 @@ impl AnalyzerSession {
     where
         R: DeserializeOwned,
     {
-        let params = self.convert_params_for_server(method, params)?;
-        let request = self.wrap_request(method, &params);
-        let response = self
-            .send_request(request)
-            .await
-            .map_err(|err| Error::Analyzer(format!("リクエスト送信に失敗しました: {err}")))?;
-        let result = response
-            .get("result")
-            .ok_or_else(|| Error::Analyzer("レスポンスに result が存在しません".into()))?;
-        let converted_result = self.convert_result_from_server(method, result.clone())?;
-        serde_json::from_value(converted_result)
-            .map_err(|err| Error::Analyzer(format!("レスポンスのパースに失敗しました: {err}")))
+        const MAX_RETRIES: usize = 3;
+        for attempt in 0..=MAX_RETRIES {
+            let adjusted_params = self.convert_params_for_server(method, params.clone())?;
+            let request = self.wrap_request(method, &adjusted_params);
+            let response = self
+                .send_request(request)
+                .await
+                .map_err(|err| Error::Analyzer(format!("リクエスト送信に失敗しました: {err}")))?;
+
+            if let Some(error) = response.get("error") {
+                if Self::is_content_modified_error(error) && attempt < MAX_RETRIES {
+                    sleep(Duration::from_millis(200)).await;
+                    continue;
+                }
+                return Err(Error::Analyzer(format!("rust-analyzer error: {error}")));
+            }
+
+            let result = response
+                .get("result")
+                .ok_or_else(|| Error::Analyzer("レスポンスに result が存在しません".into()))?;
+            let converted_result = self.convert_result_from_server(method, result.clone())?;
+            return serde_json::from_value(converted_result).map_err(|err| {
+                Error::Analyzer(format!("レスポンスのパースに失敗しました: {err}"))
+            });
+        }
+        Err(Error::Analyzer(
+            "rust-analyzer からのレスポンス取得に失敗しました (リトライ上限)".into(),
+        ))
+    }
+
+    fn is_content_modified_error(value: &Value) -> bool {
+        value
+            .get("code")
+            .and_then(|code| code.as_i64())
+            .map(|code| code == -32801)
+            .unwrap_or(false)
     }
 
     /// プロセスを終了させる。
@@ -251,6 +275,31 @@ impl AnalyzerSession {
         {
             let mut reader = self.reader.lock().await;
             *reader = Some(BufReader::new(stdout));
+        }
+        if let Some(stderr) = child.stderr.take() {
+            let workspace = self.config.workspace_root.clone();
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(stderr);
+                loop {
+                    let mut line = String::new();
+                    match reader.read_line(&mut line).await {
+                        Ok(0) => break,
+                        Ok(_) => {
+                            let trimmed = line.trim_end();
+                            if !trimmed.is_empty() {
+                                eprintln!("[rust-analyzer][{}] {}", workspace.display(), trimmed);
+                            }
+                        }
+                        Err(err) => {
+                            eprintln!(
+                                "[rust-analyzer][{}] stderr 読み取りに失敗しました: {err}",
+                                workspace.display()
+                            );
+                            break;
+                        }
+                    }
+                }
+            });
         }
         let mut child_lock = self.child.lock().await;
         *child_lock = Some(child);
@@ -414,7 +463,12 @@ impl AnalyzerSession {
 
     fn convert_result_from_server(&self, method: &str, result: Value) -> Result<Value> {
         if result.is_null() {
-            return Ok(Value::Array(Vec::new()));
+            return match method {
+                "textDocument/definition" | "textDocument/references" => {
+                    Ok(Value::Array(Vec::new()))
+                }
+                _ => Ok(Value::Null),
+            };
         }
         if !self.uses_windows_environment() {
             return Ok(result);
@@ -545,7 +599,17 @@ impl AnalyzerSession {
             let message = self.read_message().await?;
             match message.get("id").and_then(|v| v.as_i64()) {
                 Some(id) if id == expected_id => return Ok(message),
-                Some(_) | None => continue, // 他イベントは現段階では無視
+                Some(_) => continue,
+                None => {
+                    if let Some(method) = message.get("method").and_then(|v| v.as_str()) {
+                        if let Some(params) = message.get("params") {
+                            eprintln!("[rust-analyzer-notify] method={method} params={}", params);
+                        } else {
+                            eprintln!("[rust-analyzer-notify] method={method}");
+                        }
+                    }
+                    continue;
+                }
             }
         }
     }

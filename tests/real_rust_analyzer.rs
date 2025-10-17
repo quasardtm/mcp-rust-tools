@@ -6,7 +6,6 @@ use mcp_rust_tools::lsp::requests;
 use mcp_rust_tools::lsp::responses::Location;
 use mcp_rust_tools::{Error, Result};
 use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use tempfile::TempDir;
 
@@ -104,17 +103,13 @@ async fn real_windows_rust_analyzer_definition() -> Result<()> {
         return Ok(());
     }
 
-    let base_dir = PathBuf::from("/mnt/d/wsl/ra_testspace");
-    if !base_dir.exists() {
-        return Err(Error::Config(
-            "/mnt/d/wsl/ra_testspace が存在しません。RUN_WINDOWS_RA_TEST を実行する前に作成してください。".into(),
-        ));
-    }
-
-    let timestamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|err| Error::Internal(format!("timestamp error: {err}")))?;
-    let workspace_root = base_dir.join(format!("case_{}", timestamp.as_millis()));
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let base_dir = repo_root.join("target").join("windows_ra_tests");
+    std::fs::create_dir_all(&base_dir)
+        .map_err(|err| Error::Internal(format!("create base dir error: {err}")))?;
+    let temp_workspace = TempDir::new_in(&base_dir)
+        .map_err(|err| Error::Internal(format!("tempdir error: {err}")))?;
+    let workspace_root = temp_workspace.path().to_path_buf();
     std::fs::create_dir_all(workspace_root.join("src"))
         .map_err(|err| Error::Internal(format!("create dir error: {err}")))?;
     std::fs::write(
@@ -198,12 +193,5 @@ components = ["rust-analyzer"]
     );
 
     session.shutdown().await?;
-    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-    if let Err(err) = std::fs::remove_dir_all(&workspace_root) {
-        eprintln!(
-            "failed to remove windows test workspace {}: {err}",
-            workspace_root.display()
-        );
-    }
     Ok(())
 }
