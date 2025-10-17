@@ -15,7 +15,8 @@ use tokio::time::{Duration, sleep};
 
 use crate::analyzer::{AnalyzerConfig, LauncherKind};
 use crate::lsp::requests::{self, HoverParams, ReferencesParams};
-use crate::util::path::wsl_to_windows;
+use crate::lsp::responses::Location;
+use crate::util::path::{windows_to_wsl, wsl_to_windows};
 use crate::{Error, Result};
 
 /// rust-analyzer との通信状態。
@@ -106,16 +107,13 @@ impl AnalyzerSession {
             .await
             .map_err(|err| Error::Analyzer(format!("ファイルの読み込みに失敗しました: {err}")))?;
 
-        let url = Url::from_file_path(&path).map_err(|_| {
-            Error::Analyzer(format!(
-                "ファイルパスを URI に変換できません: {}",
-                path.display()
-            ))
-        })?;
+        let server_url = self
+            .path_to_server_url(&path)
+            .map_err(|err| Error::Analyzer(format!("URI の算出に失敗しました: {err}")))?;
 
         let params = DidOpenTextDocumentParams {
             text_document: TextDocumentItem {
-                uri: url,
+                uri: server_url,
                 language_id: "rust".to_string(),
                 version: 1,
                 text,
@@ -148,6 +146,7 @@ impl AnalyzerSession {
     where
         R: DeserializeOwned,
     {
+        let params = self.convert_params_for_server(method, params)?;
         let request = self.wrap_request(method, &params);
         let response = self
             .send_request(request)
@@ -156,7 +155,8 @@ impl AnalyzerSession {
         let result = response
             .get("result")
             .ok_or_else(|| Error::Analyzer("レスポンスに result が存在しません".into()))?;
-        serde_json::from_value(result.clone())
+        let converted_result = self.convert_result_from_server(method, result.clone())?;
+        serde_json::from_value(converted_result)
             .map_err(|err| Error::Analyzer(format!("レスポンスのパースに失敗しました: {err}")))
     }
 
@@ -293,20 +293,131 @@ impl AnalyzerSession {
     }
 
     fn windows_workspace_path(&self) -> Result<PathBuf> {
-        let root = &self.config.workspace_root;
-        if let Some(converted) = wsl_to_windows(root) {
+        self.path_for_server(&self.config.workspace_root)
+            .map_err(|err| {
+                Error::Config(format!(
+                    "Windows 側の rustup を使用するには、パス変換が必要です: {err}"
+                ))
+            })
+    }
+
+    fn uses_windows_launcher(&self) -> bool {
+        matches!(
+            self.config.launcher.kind(),
+            LauncherKind::WindowsRustup { .. }
+        )
+    }
+
+    fn path_for_server(&self, path: &Path) -> Result<PathBuf> {
+        if !self.uses_windows_launcher() {
+            return Ok(path.to_path_buf());
+        }
+        if let Some(converted) = wsl_to_windows(path) {
             return Ok(converted);
         }
-        let as_str = root.to_str().ok_or_else(|| {
-            Error::Config("workspace_root に非 UTF-8 文字が含まれています".into())
+        let path_str = path.to_str().ok_or_else(|| {
+            Error::Analyzer(format!(
+                "パスに非 UTF-8 文字が含まれており変換できません: {}",
+                path.display()
+            ))
         })?;
-        if as_str.contains(':') {
-            return Ok(PathBuf::from(as_str));
+        if path_str.contains(':') || path_str.starts_with("\\\\") {
+            return Ok(PathBuf::from(path_str));
         }
-        Err(Error::Config(
-            "Windows 側の rustup を使用するには、workspace_root を Windows から参照可能なパスに配置してください（例: /mnt/c/...）"
-                .into(),
-        ))
+        Err(Error::Analyzer(format!(
+            "Windows rust-analyzer 用にパスを変換できません: {}",
+            path.display()
+        )))
+    }
+
+    fn path_to_server_url(&self, path: &Path) -> Result<Url> {
+        let server_path = self.path_for_server(path)?;
+        Url::from_file_path(&server_path).map_err(|_| {
+            Error::Analyzer(format!(
+                "ファイルパスを URI に変換できません: {}",
+                server_path.display()
+            ))
+        })
+    }
+
+    fn convert_params_for_server(&self, method: &str, mut params: Value) -> Result<Value> {
+        if !self.uses_windows_launcher() {
+            return Ok(params);
+        }
+        match method {
+            "textDocument/definition" | "textDocument/references" | "textDocument/hover" => {
+                self.rewrite_text_document_uri(&mut params)?;
+                Ok(params)
+            }
+            _ => Ok(params),
+        }
+    }
+
+    fn rewrite_text_document_uri(&self, params: &mut Value) -> Result<()> {
+        let map = match params.as_object_mut() {
+            Some(map) => map,
+            None => return Ok(()),
+        };
+        let text_document = match map.get_mut("textDocument") {
+            Some(value) => value,
+            None => return Ok(()),
+        };
+        let doc_map = match text_document.as_object_mut() {
+            Some(map) => map,
+            None => return Ok(()),
+        };
+        let uri_value = match doc_map.get_mut("uri") {
+            Some(value) => value,
+            None => return Ok(()),
+        };
+        let uri_str = match uri_value.as_str() {
+            Some(uri) => uri,
+            None => return Ok(()),
+        };
+        let client_path = self.uri_to_path(uri_str).ok_or_else(|| {
+            Error::Analyzer(format!("URI をパスに変換できませんでした: {uri_str}"))
+        })?;
+        let server_url = self.path_to_server_url(&client_path)?;
+        *uri_value = Value::String(server_url.to_string());
+        Ok(())
+    }
+
+    fn convert_result_from_server(&self, method: &str, result: Value) -> Result<Value> {
+        if !self.uses_windows_launcher() {
+            return Ok(result);
+        }
+        match method {
+            "textDocument/definition" | "textDocument/references" => {
+                let mut locations: Vec<Location> =
+                    serde_json::from_value(result.clone()).map_err(|err| {
+                        Error::Analyzer(format!("レスポンスのパースに失敗しました: {err}"))
+                    })?;
+                for location in &mut locations {
+                    self.rewrite_location_uri(location)?;
+                }
+                serde_json::to_value(locations).map_err(|err| {
+                    Error::Internal(format!("レスポンスのシリアライズに失敗しました: {err}"))
+                })
+            }
+            _ => Ok(result),
+        }
+    }
+
+    fn rewrite_location_uri(&self, location: &mut Location) -> Result<()> {
+        let path = match self.uri_to_path(&location.uri) {
+            Some(path) => path,
+            None => return Ok(()),
+        };
+        if let Some(wsl_path) = windows_to_wsl(&path) {
+            let uri = Url::from_file_path(&wsl_path).map_err(|_| {
+                Error::Analyzer(format!(
+                    "Location パスを URI に変換できません: {}",
+                    wsl_path.display()
+                ))
+            })?;
+            location.uri = uri.to_string();
+        }
+        Ok(())
     }
 
     async fn perform_initialize(&self) -> Result<()> {

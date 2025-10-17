@@ -1,9 +1,9 @@
 //! LSP レスポンスの抽象化。
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 /// LSP の位置情報。
-#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 pub struct Location {
     #[serde(rename = "uri")]
     pub uri: String,
@@ -11,27 +11,27 @@ pub struct Location {
 }
 
 /// LSP の範囲。
-#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 pub struct Range {
     pub start: Position,
     pub end: Position,
 }
 
 /// LSP の位置。
-#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 pub struct Position {
     pub line: u32,
     pub character: u32,
 }
 
 /// `textDocument/hover` のレスポンス。
-#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 pub struct Hover {
     pub contents: HoverContents,
 }
 
 /// Hover の内容。Markdown やプレーンテキストの可能性がある。
-#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 #[serde(untagged)]
 pub enum HoverContents {
     /// Markdown 等のマークアップ付きコンテンツ。
@@ -43,7 +43,7 @@ pub enum HoverContents {
 }
 
 /// マークアップ付きの hover コンテンツ。
-#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 pub struct MarkupContent {
     pub kind: String,
     pub value: String,
