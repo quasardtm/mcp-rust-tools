@@ -1,6 +1,6 @@
 //! rust-analyzer プロセスとの通信セッション。
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -11,8 +11,8 @@ use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
-use tokio::sync::Mutex;
-use tokio::time::{Duration, sleep};
+use tokio::sync::{Mutex, Notify};
+use tokio::time::{Duration, sleep, timeout};
 
 use crate::analyzer::{AnalyzerConfig, LaunchStrategy};
 use crate::lsp::requests::{self, HoverParams, ReferencesParams};
@@ -40,6 +40,29 @@ pub struct AnalyzerSession {
     reader: Arc<Mutex<Option<BufReader<ChildStdout>>>>,
     request_counter: AtomicI64,
     opened_documents: Arc<Mutex<HashSet<PathBuf>>>,
+    document_states: Arc<Mutex<HashMap<PathBuf, DocumentState>>>,
+}
+
+#[derive(Debug)]
+struct DocumentState {
+    ready: bool,
+    notify: Arc<Notify>,
+}
+
+impl DocumentState {
+    fn pending() -> Self {
+        Self {
+            ready: false,
+            notify: Arc::new(Notify::new()),
+        }
+    }
+
+    fn mark_ready(&mut self) {
+        if !self.ready {
+            self.ready = true;
+            self.notify.notify_waiters();
+        }
+    }
 }
 
 impl AnalyzerSession {
@@ -54,6 +77,7 @@ impl AnalyzerSession {
             reader: Arc::new(Mutex::new(None)),
             request_counter: AtomicI64::new(1),
             opened_documents: Arc::new(Mutex::new(HashSet::new())),
+            document_states: Arc::new(Mutex::new(HashMap::new())),
         };
         session
             .spawn_process()
@@ -111,15 +135,21 @@ impl AnalyzerSession {
         let server_url = self
             .path_to_server_url(&path)
             .map_err(|err| Error::Analyzer(format!("URI の算出に失敗しました: {err}")))?;
+        let server_url_string = server_url.to_string();
 
         let params = DidOpenTextDocumentParams {
             text_document: TextDocumentItem {
-                uri: server_url,
+                uri: server_url.clone(),
                 language_id: "rust".to_string(),
                 version: 1,
                 text,
             },
         };
+
+        eprintln!(
+            "[rust-analyzer] didOpen client_path={} server_uri={server_url_string}",
+            path.display()
+        );
 
         self.send_notification(
             "textDocument/didOpen",
@@ -129,8 +159,11 @@ impl AnalyzerSession {
         )
         .await?;
 
-        let mut opened = self.opened_documents.lock().await;
-        opened.insert(path);
+        {
+            let mut opened = self.opened_documents.lock().await;
+            opened.insert(path.clone());
+        }
+        self.mark_document_pending(&path).await;
         Ok(())
     }
 
@@ -148,7 +181,13 @@ impl AnalyzerSession {
         R: DeserializeOwned,
     {
         const MAX_RETRIES: usize = 3;
+        let doc_path = self.extract_document_path(method, &params);
         for attempt in 0..=MAX_RETRIES {
+            if let Some(path) = doc_path.as_ref() {
+                self.wait_for_document_ready(path, Duration::from_secs(5))
+                    .await?;
+            }
+
             let adjusted_params = self.convert_params_for_server(method, params.clone())?;
             let request = self.wrap_request(method, &adjusted_params);
             let response = self
@@ -168,6 +207,15 @@ impl AnalyzerSession {
                 .get("result")
                 .ok_or_else(|| Error::Analyzer("レスポンスに result が存在しません".into()))?;
             let converted_result = self.convert_result_from_server(method, result.clone())?;
+            if let Some(path) = doc_path.as_ref()
+                && !self.is_document_ready(path).await
+                && Self::result_indicates_unready(method, &converted_result)
+                && attempt < MAX_RETRIES
+            {
+                self.wait_for_document_ready(path, Duration::from_secs(5))
+                    .await?;
+                continue;
+            }
             return serde_json::from_value(converted_result).map_err(|err| {
                 Error::Analyzer(format!("レスポンスのパースに失敗しました: {err}"))
             });
@@ -183,6 +231,108 @@ impl AnalyzerSession {
             .and_then(|code| code.as_i64())
             .map(|code| code == -32801)
             .unwrap_or(false)
+    }
+
+    fn result_indicates_unready(method: &str, result: &Value) -> bool {
+        match method {
+            "textDocument/hover" => result.is_null(),
+            "textDocument/definition" | "textDocument/references" => {
+                result.as_array().map(|arr| arr.is_empty()).unwrap_or(false)
+            }
+            _ => false,
+        }
+    }
+
+    fn extract_document_path(&self, method: &str, params: &Value) -> Option<PathBuf> {
+        match method {
+            "textDocument/definition" | "textDocument/references" | "textDocument/hover" => params
+                .get("textDocument")?
+                .get("uri")?
+                .as_str()
+                .and_then(|uri| self.uri_to_path(uri)),
+            _ => None,
+        }
+    }
+
+    async fn mark_document_pending(&self, path: &Path) {
+        let mut states = self.document_states.lock().await;
+        states.insert(path.to_path_buf(), DocumentState::pending());
+    }
+
+    async fn mark_document_ready(&self, path: &Path) {
+        let mut states = self.document_states.lock().await;
+        if let Some(state) = states.get_mut(path) {
+            state.mark_ready();
+        } else {
+            let mut state = DocumentState::pending();
+            state.mark_ready();
+            states.insert(path.to_path_buf(), state);
+        }
+    }
+
+    async fn is_document_ready(&self, path: &Path) -> bool {
+        let states = self.document_states.lock().await;
+        states.get(path).map(|state| state.ready).unwrap_or(true)
+    }
+
+    async fn wait_for_document_ready(&self, path: &Path, limit: Duration) -> Result<()> {
+        let notify = {
+            let mut states = self.document_states.lock().await;
+            match states.get_mut(path) {
+                Some(state) if state.ready => return Ok(()),
+                Some(state) => state.notify.clone(),
+                None => return Ok(()),
+            }
+        };
+
+        if timeout(limit, notify.notified()).await.is_err() {
+            eprintln!(
+                "[rust-analyzer] publishDiagnostics タイムアウト: {}",
+                path.display()
+            );
+        }
+        Ok(())
+    }
+
+    async fn process_notification(&self, message: &Value) {
+        if let Some(method) = message.get("method").and_then(|m| m.as_str()) {
+            match method {
+                "textDocument/publishDiagnostics" => {
+                    if let Some(params) = message.get("params")
+                        && let Some(uri) = params.get("uri").and_then(|u| u.as_str())
+                        && let Some(path) = self.notification_uri_to_path(uri)
+                    {
+                        self.mark_document_ready(&path).await;
+                    }
+                }
+                _ => {
+                    if let Some(params) = message.get("params") {
+                        eprintln!("[rust-analyzer-notify] method={method} params={}", params);
+                    } else {
+                        eprintln!("[rust-analyzer-notify] method={method}");
+                    }
+                }
+            }
+        }
+    }
+
+    fn notification_uri_to_path(&self, uri: &str) -> Option<PathBuf> {
+        let mut path_opt = self.uri_to_path(uri);
+        if path_opt.is_none()
+            && let Ok(url) = Url::parse(uri)
+            && let Ok(path) = url.to_file_path()
+        {
+            path_opt = Some(path);
+        }
+        if let Some(path) = path_opt {
+            if self.uses_windows_environment()
+                && let Some(wsl_path) = windows_to_wsl(&path)
+            {
+                return Some(wsl_path);
+            }
+            return Some(path);
+        }
+        None
     }
 
     /// プロセスを終了させる。
@@ -326,11 +476,18 @@ impl AnalyzerSession {
     }
 
     fn build_wsl_rustup_command(&self, command_path: &Path) -> Result<Command> {
+        let channel = self.config.toolchain.channel_or_default();
         let mut command = Command::new(command_path);
         command.arg("run");
-        command.arg(self.config.toolchain.channel_or_default());
+        command.arg(channel);
         command.arg("rust-analyzer");
         command.current_dir(&self.config.workspace_root);
+        eprintln!(
+            "[rust-analyzer] spawn rustup (WSL): {:?} run {} rust-analyzer (cwd={})",
+            command_path,
+            channel,
+            self.config.workspace_root.display()
+        );
         Ok(command)
     }
 
@@ -339,11 +496,18 @@ impl AnalyzerSession {
         // WSL パスのままにする。Windows パスを current_dir に渡すと WSL 側で
         // パス解決に失敗するため。
         let _ = self.windows_workspace_path()?;
+        let channel = self.config.toolchain.channel_or_default();
         let mut command = Command::new(command_path);
         command.arg("run");
-        command.arg(self.config.toolchain.channel_or_default());
+        command.arg(channel);
         command.arg("rust-analyzer.exe");
         command.current_dir(&self.config.workspace_root);
+        eprintln!(
+            "[rust-analyzer] spawn rustup (Windows): {:?} run {} rust-analyzer.exe (cwd={})",
+            command_path,
+            channel,
+            self.config.workspace_root.display()
+        );
         Ok(command)
     }
 
@@ -601,13 +765,7 @@ impl AnalyzerSession {
                 Some(id) if id == expected_id => return Ok(message),
                 Some(_) => continue,
                 None => {
-                    if let Some(method) = message.get("method").and_then(|v| v.as_str()) {
-                        if let Some(params) = message.get("params") {
-                            eprintln!("[rust-analyzer-notify] method={method} params={}", params);
-                        } else {
-                            eprintln!("[rust-analyzer-notify] method={method}");
-                        }
-                    }
+                    self.process_notification(&message).await;
                     continue;
                 }
             }
@@ -863,6 +1021,7 @@ while True:
             reader: Arc::new(Mutex::new(None)),
             request_counter: AtomicI64::new(1),
             opened_documents: Arc::new(Mutex::new(HashSet::new())),
+            document_states: Arc::new(Mutex::new(HashMap::new())),
         };
         let payload = session.build_definition_request("file:///path/to/main.rs", 10, 4);
         assert_eq!(payload["jsonrpc"], "2.0");
@@ -886,6 +1045,7 @@ while True:
             reader: Arc::new(Mutex::new(None)),
             request_counter: AtomicI64::new(1),
             opened_documents: Arc::new(Mutex::new(HashSet::new())),
+            document_states: Arc::new(Mutex::new(HashMap::new())),
         };
         let first = session.wrap_request("example/method", &json!({}));
         let second = session.wrap_request("example/method", &json!({}));
@@ -903,6 +1063,7 @@ while True:
             reader: Arc::new(Mutex::new(None)),
             request_counter: AtomicI64::new(32),
             opened_documents: Arc::new(Mutex::new(HashSet::new())),
+            document_states: Arc::new(Mutex::new(HashMap::new())),
         };
         let params = requests::references_params("file:///src/lib.rs", 2, 8, false);
         let payload = session.build_references_request(&params);
@@ -921,6 +1082,7 @@ while True:
             reader: Arc::new(Mutex::new(None)),
             request_counter: AtomicI64::new(1),
             opened_documents: Arc::new(Mutex::new(HashSet::new())),
+            document_states: Arc::new(Mutex::new(HashMap::new())),
         };
         let size = { session.opened_documents.lock().await.len() };
         assert_eq!(size, 0);
@@ -945,6 +1107,7 @@ while True:
             reader: Arc::new(Mutex::new(None)),
             request_counter: AtomicI64::new(1),
             opened_documents: Arc::new(Mutex::new(HashSet::new())),
+            document_states: Arc::new(Mutex::new(HashMap::new())),
         };
         let error = session
             .build_command()
