@@ -460,6 +460,14 @@ mod tests {
         let workspace_root = temp_dir.path().to_path_buf();
 
         let mock_path = create_mock_process_script(temp_dir.path());
+        std::fs::write(
+            temp_dir.path().join("rust-toolchain.toml"),
+            r#"[toolchain]
+channel = "stable"
+components = ["rust-analyzer"]
+"#,
+        )
+        .expect("write rust-toolchain.toml");
         let config = AnalyzerConfig {
             workspace_root,
             toolchain: ToolchainConfig {
