@@ -585,6 +585,17 @@ impl AnalyzerSession {
         Ok(message)
     }
 }
+const WINDOWS_URI_ENCODE: &AsciiSet = &CONTROLS
+    .add(b' ')
+    .add(b'"')
+    .add(b'#')
+    .add(b'%')
+    .add(b'<')
+    .add(b'>')
+    .add(b'?')
+    .add(b'`')
+    .add(b'{')
+    .add(b'}');
 
 #[cfg(test)]
 mod tests {
@@ -880,14 +891,3 @@ while True:
         }
     }
 }
-const WINDOWS_URI_ENCODE: &AsciiSet = &CONTROLS
-    .add(b' ')
-    .add(b'"')
-    .add(b'#')
-    .add(b'%')
-    .add(b'<')
-    .add(b'>')
-    .add(b'?')
-    .add(b'`')
-    .add(b'{')
-    .add(b'}');

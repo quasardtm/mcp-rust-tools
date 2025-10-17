@@ -175,7 +175,7 @@ impl McpServer {
         }
     }
 
-    #[tool(name = "ra.definition", description = "Go to definition")]
+    #[tool(name = "ra_definition", description = "Go to definition")]
     async fn definition(
         &self,
         Parameters(input): Parameters<DefinitionInput>,
@@ -183,7 +183,7 @@ impl McpServer {
         self.handle_definition(input).await
     }
 
-    #[tool(name = "ra.references", description = "Find references")]
+    #[tool(name = "ra_references", description = "Find references")]
     async fn references(
         &self,
         Parameters(input): Parameters<ReferencesInput>,
@@ -191,7 +191,7 @@ impl McpServer {
         self.handle_references(input).await
     }
 
-    #[tool(name = "ra.hover", description = "Hover information")]
+    #[tool(name = "ra_hover", description = "Hover information")]
     async fn hover(
         &self,
         Parameters(input): Parameters<HoverInput>,
