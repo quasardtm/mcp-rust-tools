@@ -65,12 +65,9 @@ impl ToolchainConfig {
             return Ok(config);
         }
 
-        let spec = match RustToolchainSpec::load(workspace_root) {
-            Ok(spec) => spec,
-            Err(err) => {
-                if need_component_check {
-                    return Err(err);
-                }
+        let spec = match RustToolchainSpec::load(workspace_root)? {
+            Some(spec) => spec,
+            None => {
                 if need_channel {
                     config.channel.get_or_insert_with(|| "stable".to_string());
                 }
@@ -204,13 +201,10 @@ struct RustToolchainSpec {
 
 impl RustToolchainSpec {
     /// 指定ワークスペースから `rust-toolchain.toml` を読み取る。
-    fn load(workspace_root: &Path) -> Result<Self> {
+    fn load(workspace_root: &Path) -> Result<Option<Self>> {
         let path = workspace_root.join("rust-toolchain.toml");
         if !path.exists() {
-            return Err(Error::Config(format!(
-                "{} に rust-toolchain.toml が存在しません",
-                workspace_root.display()
-            )));
+            return Ok(None);
         }
         let content = fs::read_to_string(&path).map_err(|err| {
             Error::Config(format!(
@@ -224,11 +218,11 @@ impl RustToolchainSpec {
             Error::Config("rust-toolchain.toml に [toolchain] セクションが存在しません".into())
         })?;
         match toolchain_value {
-            toml::Value::Table(table) => Ok(Self::from_table(table)),
-            toml::Value::String(channel) => Ok(Self {
+            toml::Value::Table(table) => Ok(Some(Self::from_table(table))),
+            toml::Value::String(channel) => Ok(Some(Self {
                 channel: Some(channel.trim().to_string()),
                 ..Default::default()
-            }),
+            })),
             _ => Err(Error::Config(
                 "rust-toolchain.toml の toolchain セクションの形式が不正です".into(),
             )),
@@ -328,5 +322,19 @@ components = ["rustfmt"]
             .resolve_from_workspace(temp.path())
             .expect("resolve without toolchain file");
         assert_eq!(resolved.channel_or_default(), "stable");
+    }
+
+    #[test]
+    fn resolve_without_toolchain_file_and_ensure_flag() {
+        let temp = TempDir::new().expect("tempdir");
+        let config = ToolchainConfig {
+            channel: None,
+            ensure_rust_analyzer: true,
+        };
+        let resolved = config
+            .resolve_from_workspace(temp.path())
+            .expect("resolve without toolchain file even when ensure flag is set");
+        assert_eq!(resolved.channel_or_default(), "stable");
+        assert!(resolved.ensure_rust_analyzer);
     }
 }
