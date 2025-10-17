@@ -190,6 +190,7 @@ components = ["rust-analyzer"]
     );
 
     session.shutdown().await?;
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     if let Err(err) = std::fs::remove_dir_all(&workspace_root) {
         eprintln!(
             "failed to remove windows test workspace {}: {err}",

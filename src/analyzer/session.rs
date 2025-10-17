@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 
 use lsp_types::{DidOpenTextDocumentParams, TextDocumentItem, Url};
+use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -274,7 +275,10 @@ impl AnalyzerSession {
     }
 
     fn build_windows_command(&self, rustup_path: &Path) -> Result<Command> {
-        let workspace = self.windows_workspace_path()?;
+        // 変換可能かどうかを事前に検証するだけで、プロセスのカレントディレクトリは
+        // WSL パスのままにする。Windows パスを current_dir に渡すと WSL 側で
+        // パス解決に失敗するため。
+        let _ = self.windows_workspace_path()?;
         let rustup_str = rustup_path.to_str().ok_or_else(|| {
             Error::Config("rustup.exe のパスに非 UTF-8 文字が含まれています".into())
         })?;
@@ -282,7 +286,7 @@ impl AnalyzerSession {
         command.arg("run");
         command.arg(self.config.toolchain.channel_or_default());
         command.arg("rust-analyzer.exe");
-        command.current_dir(&workspace);
+        command.current_dir(&self.config.workspace_root);
         Ok(command)
     }
 
@@ -331,11 +335,32 @@ impl AnalyzerSession {
     }
 
     fn path_to_server_url(&self, path: &Path) -> Result<Url> {
-        let server_path = self.path_for_server(path)?;
-        Url::from_file_path(&server_path).map_err(|_| {
+        if self.uses_windows_launcher() {
+            let server_path = self.path_for_server(path)?;
+            let path_str = server_path.to_str().ok_or_else(|| {
+                Error::Analyzer(format!(
+                    "ファイルパスに非 UTF-8 文字が含まれているため URI を生成できません: {}",
+                    server_path.display()
+                ))
+            })?;
+            let is_unc = path_str.starts_with("\\\\");
+            let normalized = path_str.replace('\\', "/");
+            let trimmed = if is_unc {
+                normalized.trim_start_matches('/')
+            } else {
+                normalized.as_str()
+            };
+            let encoded = utf8_percent_encode(trimmed, WINDOWS_URI_ENCODE).to_string();
+            let prefix = if is_unc { "file://" } else { "file:///" };
+            let uri = format!("{prefix}{encoded}");
+            return Url::parse(&uri).map_err(|err| {
+                Error::Analyzer(format!("URI の構築に失敗しました ({uri}): {err}"))
+            });
+        }
+        Url::from_file_path(path).map_err(|_| {
             Error::Analyzer(format!(
                 "ファイルパスを URI に変換できません: {}",
-                server_path.display()
+                path.display()
             ))
         })
     }
@@ -383,6 +408,9 @@ impl AnalyzerSession {
     }
 
     fn convert_result_from_server(&self, method: &str, result: Value) -> Result<Value> {
+        if result.is_null() {
+            return Ok(Value::Array(Vec::new()));
+        }
         if !self.uses_windows_launcher() {
             return Ok(result);
         }
@@ -427,11 +455,13 @@ impl AnalyzerSession {
         }
 
         let workspace = &self.config.workspace_root;
+        let workspace_uri = self.path_to_server_url(workspace).map_err(|err| {
+            Error::Analyzer(format!("ワークスペース URI の算出に失敗しました: {err}"))
+        })?;
         let workspace_name = workspace
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("workspace");
-        let root_uri = format!("file://{}", workspace.display());
 
         let init_params = json!({
             "processId": null,
@@ -439,10 +469,10 @@ impl AnalyzerSession {
                 "name": "mcp-rust-tools",
                 "version": env!("CARGO_PKG_VERSION"),
             },
-            "rootUri": root_uri,
+            "rootUri": workspace_uri.clone(),
             "capabilities": {},
             "workspaceFolders": [{
-                "uri": format!("file://{}", workspace.display()),
+                "uri": workspace_uri,
                 "name": workspace_name,
             }],
         });
@@ -850,3 +880,14 @@ while True:
         }
     }
 }
+const WINDOWS_URI_ENCODE: &AsciiSet = &CONTROLS
+    .add(b' ')
+    .add(b'"')
+    .add(b'#')
+    .add(b'%')
+    .add(b'<')
+    .add(b'>')
+    .add(b'?')
+    .add(b'`')
+    .add(b'{')
+    .add(b'}');

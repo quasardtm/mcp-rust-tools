@@ -4,7 +4,14 @@ use std::path::{Path, PathBuf};
 
 /// Windows パスを WSL `/mnt/<drive>/...` 形式へ変換する。
 pub fn windows_to_wsl(path: &Path) -> Option<PathBuf> {
-    let raw = path.to_str()?;
+    let original = path.to_str()?;
+    let raw = if original.starts_with('/')
+        && original.chars().nth(2).map(|ch| ch == ':').unwrap_or(false)
+    {
+        &original[1..]
+    } else {
+        original
+    };
     let mut chars = raw.chars();
     let drive_letter = chars.next()?.to_ascii_lowercase();
     if chars.next()? != ':' {
@@ -61,6 +68,13 @@ mod tests {
         let path = Path::new(r"C:\dev\project\src\main.rs");
         let converted = windows_to_wsl(path).expect("conversion");
         assert_eq!(converted, PathBuf::from("/mnt/c/dev/project/src/main.rs"));
+    }
+
+    #[test]
+    fn convert_windows_to_wsl_with_leading_slash() {
+        let path = Path::new("/d:/workspace/src/lib.rs");
+        let converted = windows_to_wsl(path).expect("conversion");
+        assert_eq!(converted, PathBuf::from("/mnt/d/workspace/src/lib.rs"));
     }
 
     #[test]

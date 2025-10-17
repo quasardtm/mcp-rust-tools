@@ -512,6 +512,7 @@ version = "0.1.0"
 dependencies = [
  "lsp-types",
  "once_cell",
+ "percent-encoding",
  "rmcp",
  "schemars",
  "serde",
