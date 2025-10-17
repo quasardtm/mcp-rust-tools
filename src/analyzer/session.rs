@@ -1,0 +1,615 @@
+//! rust-analyzer プロセスとの通信セッション。
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
+
+use serde::{Serialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::sync::Mutex;
+use tokio::time::{Duration, sleep};
+
+use crate::analyzer::{AnalyzerConfig, LauncherKind};
+use crate::lsp::requests::{self, HoverParams, ReferencesParams};
+use crate::{Error, Result};
+
+/// rust-analyzer との通信状態。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnalyzerStatus {
+    /// 起動中または初期化待ち。
+    Starting,
+    /// `initialize` 完了済みでリクエストを受け付け可能。
+    Ready,
+    /// 異常または明示的に停止した状態。
+    Stopped,
+}
+
+/// rust-analyzer プロセスのラッパー。
+pub struct AnalyzerSession {
+    config: AnalyzerConfig,
+    status: Arc<Mutex<AnalyzerStatus>>,
+    child: Arc<Mutex<Option<Child>>>,
+    writer: Arc<Mutex<Option<ChildStdin>>>,
+    reader: Arc<Mutex<Option<BufReader<ChildStdout>>>>,
+    request_counter: AtomicI64,
+    opened_documents: Arc<Mutex<HashSet<PathBuf>>>,
+}
+
+impl AnalyzerSession {
+    /// セッションを起動し、`initialize` 完了まで待機する。
+    pub async fn start(config: AnalyzerConfig) -> Result<Self> {
+        let config = config.validate()?;
+        let session = Self {
+            config,
+            status: Arc::new(Mutex::new(AnalyzerStatus::Starting)),
+            child: Arc::new(Mutex::new(None)),
+            writer: Arc::new(Mutex::new(None)),
+            reader: Arc::new(Mutex::new(None)),
+            request_counter: AtomicI64::new(1),
+            opened_documents: Arc::new(Mutex::new(HashSet::new())),
+        };
+        session
+            .spawn_process()
+            .await
+            .map_err(|err| Error::Analyzer(format!("プロセス起動に失敗しました: {err}")))?;
+        session
+            .perform_initialize()
+            .await
+            .map_err(|err| Error::Analyzer(format!("initialize に失敗しました: {err}")))?;
+        {
+            let mut status = session.status.lock().await;
+            *status = AnalyzerStatus::Ready;
+        }
+        Ok(session)
+    }
+
+    /// 現在の状態を取得する。
+    pub async fn status(&self) -> AnalyzerStatus {
+        *self.status.lock().await
+    }
+
+    /// `textDocument/definition` のリクエストを生成する。
+    pub fn build_definition_request(&self, uri: &str, line: u32, character: u32) -> Value {
+        let params = requests::definition_params(uri, line, character);
+        self.wrap_request("textDocument/definition", &params)
+    }
+
+    /// `textDocument/references` のリクエストを生成する。
+    pub fn build_references_request(&self, params: &ReferencesParams) -> Value {
+        self.wrap_request("textDocument/references", params)
+    }
+
+    /// `textDocument/hover` のリクエストを生成する。
+    pub fn build_hover_request(&self, params: &HoverParams) -> Value {
+        self.wrap_request("textDocument/hover", params)
+    }
+
+    /// 指定メソッドで JSON-RPC リクエストを発行し、結果をデシリアライズする。
+    pub async fn request<R>(&self, method: &str, params: Value) -> Result<R>
+    where
+        R: DeserializeOwned,
+    {
+        let request = self.wrap_request(method, &params);
+        let response = self
+            .send_request(request)
+            .await
+            .map_err(|err| Error::Analyzer(format!("リクエスト送信に失敗しました: {err}")))?;
+        let result = response
+            .get("result")
+            .ok_or_else(|| Error::Analyzer("レスポンスに result が存在しません".into()))?;
+        serde_json::from_value(result.clone())
+            .map_err(|err| Error::Analyzer(format!("レスポンスのパースに失敗しました: {err}")))
+    }
+
+    /// プロセスを終了させる。
+    pub async fn shutdown(&self) -> Result<()> {
+        {
+            let mut status = self.status.lock().await;
+            *status = AnalyzerStatus::Stopped;
+        }
+        {
+            let mut writer = self.writer.lock().await;
+            *writer = None;
+        }
+        {
+            let mut reader = self.reader.lock().await;
+            *reader = None;
+        }
+        let mut child_lock = self.child.lock().await;
+        if let Some(child) = child_lock.as_mut() {
+            child.start_kill().map_err(|err| {
+                Error::Analyzer(format!(
+                    "rust-analyzer の終了シグナル送信に失敗しました: {err}"
+                ))
+            })?;
+        }
+        *child_lock = None;
+        Ok(())
+    }
+
+    /// セッションを再起動する。
+    pub async fn reload(&self) -> Result<()> {
+        self.shutdown().await?;
+        {
+            let mut status = self.status.lock().await;
+            *status = AnalyzerStatus::Starting;
+        }
+        self.spawn_process()
+            .await
+            .map_err(|err| Error::Analyzer(format!("再起動に失敗しました: {err}")))?;
+        self.perform_initialize().await.map_err(|err| {
+            Error::Analyzer(format!("再起動後の initialize に失敗しました: {err}"))
+        })?;
+        {
+            let mut status = self.status.lock().await;
+            *status = AnalyzerStatus::Ready;
+        }
+        Ok(())
+    }
+
+    /// 内部で利用するリクエスト ID を採番し、JSON-RPC メッセージを生成する。
+    fn wrap_request<P>(&self, method: &str, params: &P) -> Value
+    where
+        P: Serialize,
+    {
+        let id = self.next_request_id();
+        json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        })
+    }
+
+    fn next_request_id(&self) -> i64 {
+        self.request_counter.fetch_add(1, Ordering::SeqCst)
+    }
+
+    async fn spawn_process(&self) -> Result<()> {
+        let mut command = self.build_command()?;
+        command
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let mut child = command.spawn().map_err(|err| {
+            Error::Analyzer(format!("rust-analyzer の spawn に失敗しました: {err}"))
+        })?;
+
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| Error::Analyzer("rust-analyzer stdin の取得に失敗しました".into()))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| Error::Analyzer("rust-analyzer stdout の取得に失敗しました".into()))?;
+
+        {
+            let mut writer = self.writer.lock().await;
+            *writer = Some(stdin);
+        }
+        {
+            let mut reader = self.reader.lock().await;
+            *reader = Some(BufReader::new(stdout));
+        }
+        let mut child_lock = self.child.lock().await;
+        *child_lock = Some(child);
+        Ok(())
+    }
+
+    fn build_command(&self) -> Result<Command> {
+        match self.config.launcher.kind() {
+            LauncherKind::WslRustup => self.build_wsl_command(),
+            LauncherKind::WindowsProcess { script_path } => self.build_windows_command(script_path),
+            LauncherKind::Direct { command_path } => self.build_direct_command(command_path),
+        }
+    }
+
+    fn build_wsl_command(&self) -> Result<Command> {
+        let mut command = Command::new("rustup");
+        command.arg("run");
+        command.arg(self.config.toolchain.channel_or_default());
+        command.arg("rust-analyzer");
+        command.current_dir(&self.config.workspace_root);
+        Ok(command)
+    }
+
+    fn build_windows_command(&self, script_path: &Path) -> Result<Command> {
+        let launcher_str = script_path
+            .to_str()
+            .ok_or_else(|| Error::Config("launcher_path に非 UTF-8 文字が含まれています".into()))?;
+        let mut command = Command::new("powershell.exe");
+        command.args([
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            launcher_str,
+        ]);
+        command.arg("--channel");
+        command.arg(self.config.toolchain.channel_or_default());
+        command.arg("--workspace");
+        command.arg(self.config.workspace_root.to_str().ok_or_else(|| {
+            Error::Config("workspace_root に非 UTF-8 文字が含まれています".into())
+        })?);
+        Ok(command)
+    }
+
+    fn build_direct_command(&self, command_path: &Path) -> Result<Command> {
+        let mut command = Command::new(command_path);
+        command.current_dir(&self.config.workspace_root);
+        Ok(command)
+    }
+
+    async fn perform_initialize(&self) -> Result<()> {
+        {
+            let mut opened = self.opened_documents.lock().await;
+            opened.clear();
+        }
+
+        let workspace = &self.config.workspace_root;
+        let workspace_name = workspace
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("workspace");
+        let root_uri = format!("file://{}", workspace.display());
+
+        let init_params = json!({
+            "processId": null,
+            "clientInfo": {
+                "name": "mcp-rust-tools",
+                "version": env!("CARGO_PKG_VERSION"),
+            },
+            "rootUri": root_uri,
+            "capabilities": {},
+            "workspaceFolders": [{
+                "uri": format!("file://{}", workspace.display()),
+                "name": workspace_name,
+            }],
+        });
+
+        let id = self.next_request_id();
+        let request = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "initialize",
+            "params": init_params,
+        });
+        self.send_message(&request).await?;
+        self.read_response(id).await?;
+
+        self.send_notification("initialized", json!({})).await?;
+
+        // 実際の実装では設定通知などを追加予定。現状は待機のみ。
+        sleep(Duration::from_millis(10)).await;
+        Ok(())
+    }
+
+    async fn send_request(&self, request: Value) -> Result<Value> {
+        let id = request
+            .get("id")
+            .and_then(|v| v.as_i64())
+            .ok_or_else(|| Error::Analyzer("リクエストに id が含まれていません".into()))?;
+        self.send_message(&request).await?;
+        self.read_response(id).await
+    }
+
+    async fn send_message(&self, message: &Value) -> Result<()> {
+        let payload = serde_json::to_string(message)
+            .map_err(|err| Error::Internal(format!("JSON のシリアライズに失敗しました: {err}")))?;
+        let header = format!("Content-Length: {}\r\n\r\n", payload.len());
+        let mut writer = self.writer.lock().await;
+        let writer = writer
+            .as_mut()
+            .ok_or_else(|| Error::Analyzer("rust-analyzer stdin が利用できません".into()))?;
+        writer
+            .write_all(header.as_bytes())
+            .await
+            .map_err(|err| Error::Analyzer(format!("ヘッダー書き込みに失敗しました: {err}")))?;
+        writer
+            .write_all(payload.as_bytes())
+            .await
+            .map_err(|err| Error::Analyzer(format!("ボディ書き込みに失敗しました: {err}")))?;
+        writer
+            .flush()
+            .await
+            .map_err(|err| Error::Analyzer(format!("フラッシュに失敗しました: {err}")))?;
+        Ok(())
+    }
+
+    async fn send_notification(&self, method: &str, params: Value) -> Result<()> {
+        let notification = json!({
+            "jsonrpc": "2.0",
+            "method": method,
+            "params": params,
+        });
+        self.send_message(&notification).await
+    }
+
+    async fn read_response(&self, expected_id: i64) -> Result<Value> {
+        loop {
+            let message = self.read_message().await?;
+            match message.get("id").and_then(|v| v.as_i64()) {
+                Some(id) if id == expected_id => return Ok(message),
+                Some(_) | None => continue, // 他イベントは現段階では無視
+            }
+        }
+    }
+
+    async fn read_message(&self) -> Result<Value> {
+        let mut reader = self.reader.lock().await;
+        let reader = reader
+            .as_mut()
+            .ok_or_else(|| Error::Analyzer("rust-analyzer stdout が利用できません".into()))?;
+
+        let mut content_length: Option<usize> = None;
+        loop {
+            let mut header_line = String::new();
+            let bytes = reader
+                .read_line(&mut header_line)
+                .await
+                .map_err(|err| Error::Analyzer(format!("ヘッダー読み取りに失敗しました: {err}")))?;
+            if bytes == 0 {
+                return Err(Error::Analyzer("rust-analyzer が終了しました".into()));
+            }
+            let trimmed = header_line.trim_end();
+            if trimmed.is_empty() {
+                break;
+            }
+            if let Some(value) = trimmed.strip_prefix("Content-Length:") {
+                let len = value.trim().parse::<usize>().map_err(|err| {
+                    Error::Analyzer(format!("Content-Length の解析に失敗しました: {err}"))
+                })?;
+                content_length = Some(len);
+            }
+        }
+
+        let length = content_length
+            .ok_or_else(|| Error::Analyzer("Content-Length ヘッダーが不足しています".into()))?;
+        let mut buffer = vec![0u8; length];
+        reader
+            .read_exact(&mut buffer)
+            .await
+            .map_err(|err| Error::Analyzer(format!("ボディ読み取りに失敗しました: {err}")))?;
+        let message: Value = serde_json::from_slice(&buffer)
+            .map_err(|err| Error::Analyzer(format!("JSON 解析に失敗しました: {err}")))?;
+        Ok(message)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::analyzer::{LauncherConfig, ToolchainConfig};
+    use crate::lsp::responses::{Hover, Location};
+    use tempfile::TempDir;
+
+    fn dummy_config() -> AnalyzerConfig {
+        let workspace_root = std::env::temp_dir();
+        AnalyzerConfig {
+            workspace_root,
+            toolchain: ToolchainConfig {
+                channel: Some("nightly-2025-01-01".into()),
+                ensure_rust_analyzer: true,
+            },
+            launcher: LauncherConfig::wsl(),
+        }
+    }
+
+    #[tokio::test]
+    async fn initialize_via_mock_process() -> Result<()> {
+        let temp_dir = TempDir::new().expect("tempdir");
+        let workspace_root = temp_dir.path().to_path_buf();
+
+        let mock_path = create_mock_process_script(temp_dir.path());
+        let config = AnalyzerConfig {
+            workspace_root,
+            toolchain: ToolchainConfig {
+                channel: Some("stable".into()),
+                ensure_rust_analyzer: true,
+            },
+            launcher: LauncherConfig::direct(mock_path.clone()),
+        };
+
+        let session = AnalyzerSession::start(config).await?;
+
+        // definition
+        let params = requests::definition_params("file:///src/main.rs", 0, 0);
+        let response: Vec<Location> = session
+            .request(
+                "textDocument/definition",
+                serde_json::to_value(&params).expect("serialize"),
+            )
+            .await?;
+        assert_eq!(response.len(), 1);
+        assert_eq!(response[0].uri, "file:///src/lib.rs");
+
+        // hover
+        let hover_params = requests::hover_params("file:///src/main.rs", 0, 0);
+        let hover: Hover = session
+            .request(
+                "textDocument/hover",
+                serde_json::to_value(&hover_params).expect("serialize"),
+            )
+            .await?;
+        match hover.contents {
+            crate::lsp::responses::HoverContents::Markup(markup) => {
+                assert!(markup.value.contains("mock-type"));
+            }
+            _ => panic!("unexpected hover response"),
+        }
+
+        session.shutdown().await?;
+        Ok(())
+    }
+
+    fn create_mock_process_script(dir: &Path) -> PathBuf {
+        let script_path = dir.join("mock_ra.py");
+        std::fs::write(
+            &script_path,
+            r#"#!/usr/bin/env python3
+import sys
+import json
+
+def read_message():
+    content_length = None
+    while True:
+        line = sys.stdin.readline()
+        if line == '':
+            return None
+        if line.strip() == '':
+            break
+        if line.lower().startswith('content-length:'):
+            content_length = int(line.split(':', 1)[1].strip())
+    if content_length is None:
+        return None
+    content = sys.stdin.read(content_length)
+    if not content:
+        return None
+    return json.loads(content)
+
+def send_message(payload):
+    encoded = json.dumps(payload)
+    sys.stdout.write(f"Content-Length: {len(encoded)}\r\n\r\n{encoded}")
+    sys.stdout.flush()
+
+while True:
+    message = read_message()
+    if message is None:
+        break
+    method = message.get("method")
+    if method == "initialize":
+        response = {"jsonrpc": "2.0", "id": message["id"], "result": {"capabilities": {}}}
+        send_message(response)
+    elif method == "shutdown":
+        response = {"jsonrpc": "2.0", "id": message["id"], "result": None}
+        send_message(response)
+    elif method == "exit":
+        break
+    elif method == "textDocument/definition":
+        response = {
+            "jsonrpc": "2.0",
+            "id": message["id"],
+            "result": [{
+                "uri": "file:///src/lib.rs",
+                "range": {
+                    "start": {"line": 1, "character": 0},
+                    "end": {"line": 1, "character": 3}
+                }
+            }]
+        }
+        send_message(response)
+    elif method == "textDocument/hover":
+        response = {
+            "jsonrpc": "2.0",
+            "id": message["id"],
+            "result": {
+                "contents": {
+                    "kind": "markdown",
+                    "value": "**mock-type**"
+                }
+            }
+        }
+        send_message(response)
+    elif method == "textDocument/references":
+        response = {
+            "jsonrpc": "2.0",
+            "id": message["id"],
+            "result": []
+        }
+        send_message(response)
+    else:
+        # ignore notifications such as "initialized"
+        continue
+"#,
+        )
+        .expect("write mock script");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&script_path)
+                .expect("metadata")
+                .permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&script_path, perms).expect("chmod");
+        }
+        script_path
+    }
+
+    #[test]
+    fn build_definition_request_generates_valid_json() {
+        let config = dummy_config();
+        let session = AnalyzerSession {
+            config,
+            status: Arc::new(Mutex::new(AnalyzerStatus::Starting)),
+            child: Arc::new(Mutex::new(None)),
+            writer: Arc::new(Mutex::new(None)),
+            reader: Arc::new(Mutex::new(None)),
+            request_counter: AtomicI64::new(1),
+            opened_documents: Arc::new(Mutex::new(HashSet::new())),
+        };
+        let payload = session.build_definition_request("file:///path/to/main.rs", 10, 4);
+        assert_eq!(payload["jsonrpc"], "2.0");
+        assert_eq!(payload["method"], "textDocument/definition");
+        assert_eq!(
+            payload["params"]["textDocument"]["uri"],
+            "file:///path/to/main.rs"
+        );
+        assert_eq!(payload["params"]["position"]["line"], 10);
+        assert_eq!(payload["params"]["position"]["character"], 4);
+    }
+
+    #[test]
+    fn request_id_increments_sequentially() {
+        let config = dummy_config();
+        let session = AnalyzerSession {
+            config,
+            status: Arc::new(Mutex::new(AnalyzerStatus::Starting)),
+            child: Arc::new(Mutex::new(None)),
+            writer: Arc::new(Mutex::new(None)),
+            reader: Arc::new(Mutex::new(None)),
+            request_counter: AtomicI64::new(1),
+            opened_documents: Arc::new(Mutex::new(HashSet::new())),
+        };
+        let first = session.wrap_request("example/method", &json!({}));
+        let second = session.wrap_request("example/method", &json!({}));
+        assert!(first["id"].as_i64().unwrap() < second["id"].as_i64().unwrap());
+    }
+
+    #[test]
+    fn build_references_request_wraps_include_flag() {
+        let config = dummy_config();
+        let session = AnalyzerSession {
+            config,
+            status: Arc::new(Mutex::new(AnalyzerStatus::Starting)),
+            child: Arc::new(Mutex::new(None)),
+            writer: Arc::new(Mutex::new(None)),
+            reader: Arc::new(Mutex::new(None)),
+            request_counter: AtomicI64::new(32),
+            opened_documents: Arc::new(Mutex::new(HashSet::new())),
+        };
+        let params = requests::references_params("file:///src/lib.rs", 2, 8, false);
+        let payload = session.build_references_request(&params);
+        assert_eq!(payload["method"], "textDocument/references");
+        assert_eq!(payload["params"]["context"]["includeDeclaration"], false);
+    }
+
+    #[tokio::test]
+    async fn opened_document_cache_is_initially_empty() {
+        let config = dummy_config();
+        let session = AnalyzerSession {
+            config,
+            status: Arc::new(Mutex::new(AnalyzerStatus::Starting)),
+            child: Arc::new(Mutex::new(None)),
+            writer: Arc::new(Mutex::new(None)),
+            reader: Arc::new(Mutex::new(None)),
+            request_counter: AtomicI64::new(1),
+            opened_documents: Arc::new(Mutex::new(HashSet::new())),
+        };
+        let size = { session.opened_documents.lock().await.len() };
+        assert_eq!(size, 0);
+    }
+}
