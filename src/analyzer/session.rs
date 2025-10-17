@@ -15,6 +15,7 @@ use tokio::time::{Duration, sleep};
 
 use crate::analyzer::{AnalyzerConfig, LauncherKind};
 use crate::lsp::requests::{self, HoverParams, ReferencesParams};
+use crate::util::path::wsl_to_windows;
 use crate::{Error, Result};
 
 /// rust-analyzer との通信状態。
@@ -258,7 +259,7 @@ impl AnalyzerSession {
     fn build_command(&self) -> Result<Command> {
         match self.config.launcher.kind() {
             LauncherKind::WslRustup => self.build_wsl_command(),
-            LauncherKind::WindowsProcess { script_path } => self.build_windows_command(script_path),
+            LauncherKind::WindowsRustup { rustup_path } => self.build_windows_command(rustup_path),
             LauncherKind::Direct { command_path } => self.build_direct_command(command_path),
         }
     }
@@ -272,24 +273,16 @@ impl AnalyzerSession {
         Ok(command)
     }
 
-    fn build_windows_command(&self, script_path: &Path) -> Result<Command> {
-        let launcher_str = script_path
-            .to_str()
-            .ok_or_else(|| Error::Config("launcher_path に非 UTF-8 文字が含まれています".into()))?;
-        let mut command = Command::new("powershell.exe");
-        command.args([
-            "-NoProfile",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-File",
-            launcher_str,
-        ]);
-        command.arg("--channel");
+    fn build_windows_command(&self, rustup_path: &Path) -> Result<Command> {
+        let workspace = self.windows_workspace_path()?;
+        let rustup_str = rustup_path.to_str().ok_or_else(|| {
+            Error::Config("rustup.exe のパスに非 UTF-8 文字が含まれています".into())
+        })?;
+        let mut command = Command::new(rustup_str);
+        command.arg("run");
         command.arg(self.config.toolchain.channel_or_default());
-        command.arg("--workspace");
-        command.arg(self.config.workspace_root.to_str().ok_or_else(|| {
-            Error::Config("workspace_root に非 UTF-8 文字が含まれています".into())
-        })?);
+        command.arg("rust-analyzer.exe");
+        command.current_dir(&workspace);
         Ok(command)
     }
 
@@ -297,6 +290,23 @@ impl AnalyzerSession {
         let mut command = Command::new(command_path);
         command.current_dir(&self.config.workspace_root);
         Ok(command)
+    }
+
+    fn windows_workspace_path(&self) -> Result<PathBuf> {
+        let root = &self.config.workspace_root;
+        if let Some(converted) = wsl_to_windows(root) {
+            return Ok(converted);
+        }
+        let as_str = root.to_str().ok_or_else(|| {
+            Error::Config("workspace_root に非 UTF-8 文字が含まれています".into())
+        })?;
+        if as_str.contains(':') {
+            return Ok(PathBuf::from(as_str));
+        }
+        Err(Error::Config(
+            "Windows 側の rustup を使用するには、workspace_root を Windows から参照可能なパスに配置してください（例: /mnt/c/...）"
+                .into(),
+        ))
     }
 
     async fn perform_initialize(&self) -> Result<()> {
@@ -693,5 +703,39 @@ while True:
         };
         let size = { session.opened_documents.lock().await.len() };
         assert_eq!(size, 0);
+    }
+
+    #[test]
+    fn windows_launcher_requires_convertible_workspace() {
+        let temp = TempDir::new().expect("tempdir");
+        let config = AnalyzerConfig {
+            workspace_root: temp.path().to_path_buf(),
+            toolchain: ToolchainConfig {
+                channel: Some("stable".into()),
+                ensure_rust_analyzer: false,
+            },
+            launcher: LauncherConfig::windows(),
+        };
+        let session = AnalyzerSession {
+            config,
+            status: Arc::new(Mutex::new(AnalyzerStatus::Starting)),
+            child: Arc::new(Mutex::new(None)),
+            writer: Arc::new(Mutex::new(None)),
+            reader: Arc::new(Mutex::new(None)),
+            request_counter: AtomicI64::new(1),
+            opened_documents: Arc::new(Mutex::new(HashSet::new())),
+        };
+        let error = session
+            .build_command()
+            .expect_err("workspace under /mnt/? should be required");
+        match error {
+            Error::Config(message) => {
+                assert!(
+                    message.contains("Windows 側の rustup"),
+                    "unexpected message: {message}"
+                );
+            }
+            other => panic!("expected config error, got {other:?}"),
+        }
     }
 }

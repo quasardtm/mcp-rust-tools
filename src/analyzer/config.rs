@@ -109,10 +109,19 @@ impl LauncherConfig {
         }
     }
 
-    /// Windows 側で PowerShell スクリプトから起動する。
-    pub fn windows(script_path: PathBuf) -> Self {
+    /// Windows 側で `rustup.exe` を直接呼び出す。
+    pub fn windows() -> Self {
         Self {
-            kind: LauncherKind::WindowsProcess { script_path },
+            kind: LauncherKind::WindowsRustup {
+                rustup_path: PathBuf::from("rustup.exe"),
+            },
+        }
+    }
+
+    /// Windows 側で指定パスの `rustup.exe` を利用する。
+    pub fn windows_with_rustup(rustup_path: PathBuf) -> Self {
+        Self {
+            kind: LauncherKind::WindowsRustup { rustup_path },
         }
     }
 
@@ -132,21 +141,7 @@ impl LauncherConfig {
     pub fn validate(&self) -> Result<()> {
         match &self.kind {
             LauncherKind::WslRustup => Ok(()),
-            LauncherKind::WindowsProcess { script_path } => {
-                if !script_path.exists() {
-                    return Err(Error::Config(format!(
-                        "Windows ランチャースクリプトが存在しません: {}",
-                        script_path.display()
-                    )));
-                }
-                if !is_executable(script_path) {
-                    return Err(Error::Config(format!(
-                        "Windows ランチャースクリプトに実行権限がありません: {}",
-                        script_path.display()
-                    )));
-                }
-                Ok(())
-            }
+            LauncherKind::WindowsRustup { .. } => Ok(()),
             LauncherKind::Direct { command_path } => {
                 if !command_path.exists() {
                     return Err(Error::Config(format!(
@@ -171,10 +166,10 @@ impl LauncherConfig {
 pub enum LauncherKind {
     /// WSL 内で `rustup` 経由実行する。
     WslRustup,
-    /// Windows 側の `rust-analyzer.exe` を PowerShell 経由で起動する。
-    WindowsProcess {
-        /// PowerShell スクリプトのパス。
-        script_path: PathBuf,
+    /// Windows 側の `rustup.exe` を直接実行する。
+    WindowsRustup {
+        /// `rustup.exe` のパスまたは実行名。
+        rustup_path: PathBuf,
     },
     /// 直接実行するバイナリ。
     Direct {
