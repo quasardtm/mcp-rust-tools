@@ -1,11 +1,12 @@
 //! MCP ツールの入力パラメータと LSP への変換ヘルパー。
 
+use schemars::JsonSchema;
 use serde::Deserialize;
 
 use crate::lsp::requests;
 
 /// `definition` ツールの入力。
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq, JsonSchema)]
 pub struct DefinitionInput {
     /// 解析対象の URI。
     pub uri: String,
@@ -23,7 +24,7 @@ impl DefinitionInput {
 }
 
 /// `references` ツールの入力。
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq, JsonSchema)]
 pub struct ReferencesInput {
     /// 対象 URI。
     pub uri: String,
@@ -49,7 +50,7 @@ impl ReferencesInput {
 }
 
 /// `hover` ツールの入力。
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq, JsonSchema)]
 pub struct HoverInput {
     /// 対象 URI。
     pub uri: String,

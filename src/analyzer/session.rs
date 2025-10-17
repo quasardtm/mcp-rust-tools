@@ -446,7 +446,7 @@ mod tests {
         Ok(())
     }
 
-    fn create_mock_process_script(dir: &Path) -> PathBuf {
+    pub(crate) fn create_mock_process_script(dir: &Path) -> PathBuf {
         let script_path = dir.join("mock_ra.py");
         std::fs::write(
             &script_path,

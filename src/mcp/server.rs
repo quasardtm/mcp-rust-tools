@@ -1,0 +1,307 @@
+//! MCP サーバー本体。AnalyzerSession と MCP の橋渡しを担当する。
+
+use std::{path::PathBuf, sync::Arc};
+
+use rmcp::{
+    ErrorData as McpError, ServerHandler, ServiceExt,
+    handler::server::router::tool::ToolRouter,
+    handler::server::wrapper::Parameters,
+    model::{CallToolResult, Content, ServerCapabilities, ServerInfo},
+    tool, tool_handler, tool_router,
+    transport::stdio,
+};
+use tokio::sync::Mutex;
+
+use crate::analyzer::{AnalyzerConfig, AnalyzerSession, LauncherConfig, ToolchainConfig};
+use crate::lsp::responses::{Hover, HoverContents, Location};
+use crate::mcp::tools::{DefinitionInput, HoverInput, ReferencesInput};
+
+#[derive(Clone)]
+pub struct McpServer {
+    tool_router: ToolRouter<Self>,
+    analyzer: Arc<Mutex<AnalyzerSession>>,
+}
+
+impl McpServer {
+    /// 設定値から MCP サーバーを初期化する。
+    pub async fn from_config(config: AnalyzerConfig) -> crate::Result<Self> {
+        let session = AnalyzerSession::start(config).await?;
+        Ok(Self::new(Arc::new(Mutex::new(session))))
+    }
+
+    /// AnalyzerSession を明示的に終了する。
+    pub async fn shutdown(&self) -> crate::Result<()> {
+        let session = self.analyzer.lock().await;
+        session.shutdown().await
+    }
+
+    /// MCP サーバーを起動する（標準入出力）。
+    pub async fn run_stdio(self) -> crate::Result<()> {
+        let service = self.serve(stdio()).await.map_err(|err| {
+            crate::Error::Internal(format!("MCP サーバー起動に失敗しました: {err}"))
+        })?;
+        service.waiting().await.map_err(|err| {
+            crate::Error::Internal(format!("MCP サーバー待機中に失敗しました: {err}"))
+        })?;
+        Ok(())
+    }
+
+    async fn handle_definition(
+        &self,
+        input: DefinitionInput,
+    ) -> std::result::Result<CallToolResult, McpError> {
+        let params = input.to_lsp_params();
+        let raw = serde_json::to_value(&params).map_err(|err| {
+            McpError::internal_error(
+                format!("パラメータのシリアライズに失敗しました: {err}"),
+                None,
+            )
+        })?;
+        let analyzer = self.analyzer.lock().await;
+        let locations: Vec<Location> = analyzer
+            .request("textDocument/definition", raw)
+            .await
+            .map_err(|err| McpError::internal_error(err.to_string(), None))?;
+        let output = if locations.is_empty() {
+            "定義が見つかりません".to_string()
+        } else {
+            locations
+                .iter()
+                .enumerate()
+                .map(|(idx, loc)| {
+                    format!(
+                        "{}. {}:{}:{}",
+                        idx + 1,
+                        loc.uri,
+                        loc.range.start.line + 1,
+                        loc.range.start.character + 1
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        Ok(CallToolResult::success(vec![Content::text(output)]))
+    }
+
+    async fn handle_references(
+        &self,
+        input: ReferencesInput,
+    ) -> std::result::Result<CallToolResult, McpError> {
+        let params = input.to_lsp_params();
+        let raw = serde_json::to_value(&params).map_err(|err| {
+            McpError::internal_error(
+                format!("パラメータのシリアライズに失敗しました: {err}"),
+                None,
+            )
+        })?;
+        let analyzer = self.analyzer.lock().await;
+        let locations: Vec<Location> = analyzer
+            .request("textDocument/references", raw)
+            .await
+            .map_err(|err| McpError::internal_error(err.to_string(), None))?;
+        let output = if locations.is_empty() {
+            "参照は見つかりませんでした".to_string()
+        } else {
+            locations
+                .iter()
+                .enumerate()
+                .map(|(idx, loc)| {
+                    format!(
+                        "{}. {}:{}:{}",
+                        idx + 1,
+                        loc.uri,
+                        loc.range.start.line + 1,
+                        loc.range.start.character + 1
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        Ok(CallToolResult::success(vec![Content::text(output)]))
+    }
+
+    async fn handle_hover(
+        &self,
+        input: HoverInput,
+    ) -> std::result::Result<CallToolResult, McpError> {
+        let params = input.to_lsp_params();
+        let raw = serde_json::to_value(&params).map_err(|err| {
+            McpError::internal_error(
+                format!("パラメータのシリアライズに失敗しました: {err}"),
+                None,
+            )
+        })?;
+        let analyzer = self.analyzer.lock().await;
+        let hover: Hover = analyzer
+            .request("textDocument/hover", raw)
+            .await
+            .map_err(|err| McpError::internal_error(err.to_string(), None))?;
+        let content = match hover.contents {
+            HoverContents::Markup(markup) => Content::text(markup.value),
+            HoverContents::String(text) => Content::text(text),
+            HoverContents::Strings(list) => Content::text(list.join("\n")),
+        };
+        Ok(CallToolResult::success(vec![content]))
+    }
+}
+
+#[tool_router]
+impl McpServer {
+    fn new(analyzer: Arc<Mutex<AnalyzerSession>>) -> Self {
+        Self {
+            tool_router: Self::tool_router(),
+            analyzer,
+        }
+    }
+
+    #[tool(name = "ra.definition", description = "Go to definition")]
+    async fn definition(
+        &self,
+        Parameters(input): Parameters<DefinitionInput>,
+    ) -> std::result::Result<CallToolResult, McpError> {
+        self.handle_definition(input).await
+    }
+
+    #[tool(name = "ra.references", description = "Find references")]
+    async fn references(
+        &self,
+        Parameters(input): Parameters<ReferencesInput>,
+    ) -> std::result::Result<CallToolResult, McpError> {
+        self.handle_references(input).await
+    }
+
+    #[tool(name = "ra.hover", description = "Hover information")]
+    async fn hover(
+        &self,
+        Parameters(input): Parameters<HoverInput>,
+    ) -> std::result::Result<CallToolResult, McpError> {
+        self.handle_hover(input).await
+    }
+}
+
+#[tool_handler]
+impl ServerHandler for McpServer {
+    fn get_info(&self) -> ServerInfo {
+        ServerInfo {
+            instructions: Some("Rust Analyzer MCP bridge".into()),
+            capabilities: ServerCapabilities::builder().enable_tools().build(),
+            ..Default::default()
+        }
+    }
+}
+
+/// 既定構成を構築するヘルパー。
+pub fn build_default_config(workspace_root: PathBuf) -> AnalyzerConfig {
+    AnalyzerConfig {
+        workspace_root,
+        toolchain: ToolchainConfig {
+            channel: None,
+            ensure_rust_analyzer: true,
+        },
+        launcher: LauncherConfig::wsl(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[tokio::test]
+    async fn definition_tool_returns_locations() {
+        let temp_dir = TempDir::new().expect("tempdir");
+        let workspace_root = temp_dir.path().to_path_buf();
+        let mock_path = create_mock_process_script(temp_dir.path());
+        let config = AnalyzerConfig {
+            workspace_root,
+            toolchain: ToolchainConfig::default(),
+            launcher: LauncherConfig::direct(mock_path),
+        };
+        let server = McpServer::from_config(config).await.expect("server");
+        let result = server
+            .definition(Parameters(DefinitionInput {
+                uri: "file:///src/main.rs".into(),
+                line: 0,
+                character: 0,
+            }))
+            .await
+            .expect("definition");
+        assert!(!result.content.is_empty());
+        server.shutdown().await.expect("shutdown");
+    }
+
+    fn create_mock_process_script(dir: &std::path::Path) -> PathBuf {
+        let script_path = dir.join("mock_ra_server.py");
+        let script = r#"#!/usr/bin/env python3
+import sys
+import json
+
+def read_message():
+    content_length = None
+    while True:
+        line = sys.stdin.readline()
+        if line == '':
+            return None
+        if line.strip() == '':
+            break
+        if line.lower().startswith('content-length:'):
+            content_length = int(line.split(':', 1)[1].strip())
+    if content_length is None:
+        return None
+    content = sys.stdin.read(content_length)
+    if not content:
+        return None
+    return json.loads(content)
+
+def send_message(payload):
+    encoded = json.dumps(payload)
+    sys.stdout.write("Content-Length: {}\r\n\r\n{}".format(len(encoded), encoded))
+    sys.stdout.flush()
+
+while True:
+    message = read_message()
+    if message is None:
+        break
+    method = message.get("method")
+    if method == "initialize":
+        send_message({"jsonrpc": "2.0", "id": message["id"], "result": {"capabilities": {}}})
+    elif method == "shutdown":
+        send_message({"jsonrpc": "2.0", "id": message["id"], "result": None})
+    elif method == "exit":
+        break
+    elif method == "textDocument/definition":
+        send_message({
+            "jsonrpc": "2.0",
+            "id": message["id"],
+            "result": [{
+                "uri": "file:///src/lib.rs",
+                "range": {
+                    "start": {"line": 1, "character": 0},
+                    "end": {"line": 1, "character": 3}
+                }
+            }]
+        })
+    elif method == "textDocument/hover":
+        send_message({
+            "jsonrpc": "2.0",
+            "id": message["id"],
+            "result": {"contents": {"kind": "markdown", "value": "**mock-type**"}}
+        })
+    elif method == "textDocument/references":
+        send_message({"jsonrpc": "2.0", "id": message["id"], "result": []})
+    else:
+        continue
+"#;
+        std::fs::write(&script_path, script).expect("write mock ra script");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&script_path)
+                .expect("metadata")
+                .permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&script_path, perms).expect("chmod");
+        }
+        script_path
+    }
+}
