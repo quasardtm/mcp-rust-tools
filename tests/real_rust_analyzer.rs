@@ -140,13 +140,15 @@ components = ["rust-analyzer"]
         .map_err(|err| Error::Internal(format!("write source error: {err}")))?;
 
     let uri = format!("file://{}", workspace_root.join("src/lib.rs").display());
+    let rustup_path = which::which("rustup.exe")
+        .map_err(|err| Error::Config(format!("rustup.exe の場所を解決できません: {err}")))?;
     let config = AnalyzerConfig {
         workspace_root: workspace_root.clone(),
         toolchain: ToolchainConfig {
             channel: Some("stable".into()),
             ensure_rust_analyzer: true,
         },
-        launcher: LauncherConfig::windows(),
+        launcher: LauncherConfig::windows_with_rustup(rustup_path),
     };
     let session = AnalyzerSession::start(config).await?;
     session.ensure_document(&uri).await?;
