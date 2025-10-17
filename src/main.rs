@@ -6,7 +6,7 @@ use mcp_rust_tools::{Error, Result};
 async fn main() -> Result<()> {
     let workspace_root = std::env::current_dir()
         .map_err(|err| Error::Internal(format!("作業ディレクトリの取得に失敗しました: {err}")))?;
-    let config = build_default_config(workspace_root);
+    let config = build_default_config(workspace_root)?;
     let server = McpServer::from_config(config).await?;
     server.run_stdio().await
 }

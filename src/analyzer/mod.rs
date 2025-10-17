@@ -3,5 +3,7 @@
 mod config;
 mod session;
 
-pub use config::{AnalyzerConfig, LauncherConfig, LauncherKind, ToolchainConfig};
+pub use config::{
+    AnalyzerConfig, ExecutionEnvironment, LaunchStrategy, LauncherConfig, ToolchainConfig,
+};
 pub use session::{AnalyzerSession, AnalyzerStatus};

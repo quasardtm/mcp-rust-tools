@@ -12,7 +12,7 @@ use rmcp::{
 };
 use tokio::sync::Mutex;
 
-use crate::analyzer::{AnalyzerConfig, AnalyzerSession, LauncherConfig, ToolchainConfig};
+use crate::analyzer::{AnalyzerConfig, AnalyzerSession};
 use crate::lsp::responses::{Hover, HoverContents, Location};
 use crate::mcp::tools::{DefinitionInput, HoverInput, ReferencesInput};
 
@@ -212,20 +212,14 @@ impl ServerHandler for McpServer {
 }
 
 /// 既定構成を構築するヘルパー。
-pub fn build_default_config(workspace_root: PathBuf) -> AnalyzerConfig {
-    AnalyzerConfig {
-        workspace_root,
-        toolchain: ToolchainConfig {
-            channel: None,
-            ensure_rust_analyzer: true,
-        },
-        launcher: LauncherConfig::wsl(),
-    }
+pub fn build_default_config(workspace_root: PathBuf) -> crate::Result<AnalyzerConfig> {
+    AnalyzerConfig::from_env(workspace_root)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::analyzer::{ExecutionEnvironment, LauncherConfig, ToolchainConfig};
     use lsp_types::Url;
     use tempfile::TempDir;
 
@@ -246,7 +240,7 @@ mod tests {
         let config = AnalyzerConfig {
             workspace_root,
             toolchain: ToolchainConfig::default(),
-            launcher: LauncherConfig::direct(mock_path),
+            launcher: LauncherConfig::direct(ExecutionEnvironment::Wsl, mock_path),
         };
         let server = McpServer::from_config(config).await.expect("server");
         let result = server

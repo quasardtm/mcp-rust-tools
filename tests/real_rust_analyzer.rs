@@ -1,4 +1,7 @@
-use mcp_rust_tools::analyzer::{AnalyzerConfig, AnalyzerSession, LauncherConfig, ToolchainConfig};
+use mcp_rust_tools::analyzer::{
+    AnalyzerConfig, AnalyzerSession, ExecutionEnvironment, LaunchStrategy, LauncherConfig,
+    ToolchainConfig,
+};
 use mcp_rust_tools::lsp::requests;
 use mcp_rust_tools::lsp::responses::Location;
 use mcp_rust_tools::{Error, Result};
@@ -56,7 +59,7 @@ async fn real_rust_analyzer_definition() -> Result<()> {
             channel: Some("stable".into()),
             ensure_rust_analyzer: true,
         },
-        launcher: LauncherConfig::wsl(),
+        launcher: LauncherConfig::wsl_rustup(),
     };
 
     let session = AnalyzerSession::start(config).await?;
@@ -148,7 +151,12 @@ components = ["rust-analyzer"]
             channel: Some("stable".into()),
             ensure_rust_analyzer: true,
         },
-        launcher: LauncherConfig::windows_with_rustup(rustup_path),
+        launcher: LauncherConfig::new(
+            ExecutionEnvironment::Windows,
+            LaunchStrategy::Rustup {
+                command_path: rustup_path,
+            },
+        ),
     };
     let session = AnalyzerSession::start(config).await?;
     session.ensure_document(&uri).await?;

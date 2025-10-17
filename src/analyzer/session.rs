@@ -14,7 +14,7 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::Mutex;
 use tokio::time::{Duration, sleep};
 
-use crate::analyzer::{AnalyzerConfig, LauncherKind};
+use crate::analyzer::{AnalyzerConfig, LaunchStrategy};
 use crate::lsp::requests::{self, HoverParams, ReferencesParams};
 use crate::lsp::responses::Location;
 use crate::util::path::{windows_to_wsl, wsl_to_windows};
@@ -258,15 +258,26 @@ impl AnalyzerSession {
     }
 
     fn build_command(&self) -> Result<Command> {
-        match self.config.launcher.kind() {
-            LauncherKind::WslRustup => self.build_wsl_command(),
-            LauncherKind::WindowsRustup { rustup_path } => self.build_windows_command(rustup_path),
-            LauncherKind::Direct { command_path } => self.build_direct_command(command_path),
+        let environment = self.config.launcher.environment();
+        match self.config.launcher.strategy() {
+            LaunchStrategy::Rustup { command_path } => {
+                if environment.is_windows() {
+                    self.build_windows_rustup_command(command_path)
+                } else {
+                    self.build_wsl_rustup_command(command_path)
+                }
+            }
+            LaunchStrategy::Direct { command_path } => {
+                if environment.is_windows() {
+                    let _ = self.windows_workspace_path()?;
+                }
+                self.build_direct_command(command_path)
+            }
         }
     }
 
-    fn build_wsl_command(&self) -> Result<Command> {
-        let mut command = Command::new("rustup");
+    fn build_wsl_rustup_command(&self, command_path: &Path) -> Result<Command> {
+        let mut command = Command::new(command_path);
         command.arg("run");
         command.arg(self.config.toolchain.channel_or_default());
         command.arg("rust-analyzer");
@@ -274,15 +285,12 @@ impl AnalyzerSession {
         Ok(command)
     }
 
-    fn build_windows_command(&self, rustup_path: &Path) -> Result<Command> {
+    fn build_windows_rustup_command(&self, command_path: &Path) -> Result<Command> {
         // 変換可能かどうかを事前に検証するだけで、プロセスのカレントディレクトリは
         // WSL パスのままにする。Windows パスを current_dir に渡すと WSL 側で
         // パス解決に失敗するため。
         let _ = self.windows_workspace_path()?;
-        let rustup_str = rustup_path.to_str().ok_or_else(|| {
-            Error::Config("rustup.exe のパスに非 UTF-8 文字が含まれています".into())
-        })?;
-        let mut command = Command::new(rustup_str);
+        let mut command = Command::new(command_path);
         command.arg("run");
         command.arg(self.config.toolchain.channel_or_default());
         command.arg("rust-analyzer.exe");
@@ -300,20 +308,17 @@ impl AnalyzerSession {
         self.path_for_server(&self.config.workspace_root)
             .map_err(|err| {
                 Error::Config(format!(
-                    "Windows 側の rustup を使用するには、パス変換が必要です: {err}"
+                    "Windows 環境で実行するには、パス変換が必要です: {err}"
                 ))
             })
     }
 
-    fn uses_windows_launcher(&self) -> bool {
-        matches!(
-            self.config.launcher.kind(),
-            LauncherKind::WindowsRustup { .. }
-        )
+    fn uses_windows_environment(&self) -> bool {
+        self.config.launcher.environment().is_windows()
     }
 
     fn path_for_server(&self, path: &Path) -> Result<PathBuf> {
-        if !self.uses_windows_launcher() {
+        if !self.uses_windows_environment() {
             return Ok(path.to_path_buf());
         }
         if let Some(converted) = wsl_to_windows(path) {
@@ -335,7 +340,7 @@ impl AnalyzerSession {
     }
 
     fn path_to_server_url(&self, path: &Path) -> Result<Url> {
-        if self.uses_windows_launcher() {
+        if self.uses_windows_environment() {
             let server_path = self.path_for_server(path)?;
             let path_str = server_path.to_str().ok_or_else(|| {
                 Error::Analyzer(format!(
@@ -366,7 +371,7 @@ impl AnalyzerSession {
     }
 
     fn convert_params_for_server(&self, method: &str, mut params: Value) -> Result<Value> {
-        if !self.uses_windows_launcher() {
+        if !self.uses_windows_environment() {
             return Ok(params);
         }
         match method {
@@ -411,7 +416,7 @@ impl AnalyzerSession {
         if result.is_null() {
             return Ok(Value::Array(Vec::new()));
         }
-        if !self.uses_windows_launcher() {
+        if !self.uses_windows_environment() {
             return Ok(result);
         }
         match method {
@@ -600,7 +605,7 @@ const WINDOWS_URI_ENCODE: &AsciiSet = &CONTROLS
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::analyzer::{LauncherConfig, ToolchainConfig};
+    use crate::analyzer::{ExecutionEnvironment, LauncherConfig, ToolchainConfig};
     use crate::lsp::responses::{Hover, Location};
     use tempfile::TempDir;
 
@@ -612,7 +617,7 @@ mod tests {
                 channel: Some("nightly-2025-01-01".into()),
                 ensure_rust_analyzer: true,
             },
-            launcher: LauncherConfig::wsl(),
+            launcher: LauncherConfig::wsl_rustup(),
         }
     }
 
@@ -636,7 +641,7 @@ components = ["rust-analyzer"]
                 channel: Some("stable".into()),
                 ensure_rust_analyzer: true,
             },
-            launcher: LauncherConfig::direct(mock_path.clone()),
+            launcher: LauncherConfig::direct(ExecutionEnvironment::Wsl, mock_path.clone()),
         };
 
         let session = AnalyzerSession::start(config).await?;
@@ -866,7 +871,7 @@ while True:
                 channel: Some("stable".into()),
                 ensure_rust_analyzer: false,
             },
-            launcher: LauncherConfig::windows(),
+            launcher: LauncherConfig::windows_rustup(),
         };
         let session = AnalyzerSession {
             config,
@@ -883,7 +888,7 @@ while True:
         match error {
             Error::Config(message) => {
                 assert!(
-                    message.contains("Windows 側の rustup"),
+                    message.contains("Windows 環境で実行するには"),
                     "unexpected message: {message}"
                 );
             }
