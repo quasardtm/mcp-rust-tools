@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 
+use lsp_types::{DidOpenTextDocumentParams, TextDocumentItem, Url};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -85,6 +86,60 @@ impl AnalyzerSession {
     /// `textDocument/hover` のリクエストを生成する。
     pub fn build_hover_request(&self, params: &HoverParams) -> Value {
         self.wrap_request("textDocument/hover", params)
+    }
+
+    /// 指定した URI の文書を rust-analyzer に通知する。
+    pub async fn ensure_document(&self, uri: &str) -> Result<()> {
+        let path = self
+            .uri_to_path(uri)
+            .ok_or_else(|| Error::Analyzer(format!("URI をパスに変換できませんでした: {uri}")))?;
+
+        {
+            let opened = self.opened_documents.lock().await;
+            if opened.contains(&path) {
+                return Ok(());
+            }
+        }
+
+        let text = tokio::fs::read_to_string(&path)
+            .await
+            .map_err(|err| Error::Analyzer(format!("ファイルの読み込みに失敗しました: {err}")))?;
+
+        let url = Url::from_file_path(&path).map_err(|_| {
+            Error::Analyzer(format!(
+                "ファイルパスを URI に変換できません: {}",
+                path.display()
+            ))
+        })?;
+
+        let params = DidOpenTextDocumentParams {
+            text_document: TextDocumentItem {
+                uri: url,
+                language_id: "rust".to_string(),
+                version: 1,
+                text,
+            },
+        };
+
+        self.send_notification(
+            "textDocument/didOpen",
+            serde_json::to_value(&params).map_err(|err| {
+                Error::Analyzer(format!("didOpen のシリアライズに失敗しました: {err}"))
+            })?,
+        )
+        .await?;
+
+        let mut opened = self.opened_documents.lock().await;
+        opened.insert(path);
+        Ok(())
+    }
+
+    fn uri_to_path(&self, uri: &str) -> Option<PathBuf> {
+        if let Ok(url) = Url::parse(uri) {
+            url.to_file_path().ok()
+        } else {
+            Some(PathBuf::from(uri))
+        }
     }
 
     /// 指定メソッドで JSON-RPC リクエストを発行し、結果をデシリアライズする。
@@ -417,7 +472,22 @@ mod tests {
         let session = AnalyzerSession::start(config).await?;
 
         // definition
-        let params = requests::definition_params("file:///src/main.rs", 0, 0);
+        let workspace_root = temp_dir.path();
+        let src_dir = workspace_root.join("src");
+        std::fs::create_dir_all(&src_dir).expect("create src directory");
+        let file_path = src_dir.join("main.rs");
+        std::fs::write(
+            &file_path,
+            "pub fn value() -> u32 { 1 }\n\npub fn call() -> u32 { value() }\n",
+        )
+        .expect("write sample file");
+        let file_uri = Url::from_file_path(&file_path).expect("uri").to_string();
+
+        let params = requests::definition_params(&file_uri, 2, 21);
+        session
+            .ensure_document(&file_uri)
+            .await
+            .expect("ensure document");
         let response: Vec<Location> = session
             .request(
                 "textDocument/definition",
@@ -428,7 +498,11 @@ mod tests {
         assert_eq!(response[0].uri, "file:///src/lib.rs");
 
         // hover
-        let hover_params = requests::hover_params("file:///src/main.rs", 0, 0);
+        let hover_params = requests::hover_params(&file_uri, 0, 0);
+        session
+            .ensure_document(&file_uri)
+            .await
+            .expect("ensure document");
         let hover: Hover = session
             .request(
                 "textDocument/hover",

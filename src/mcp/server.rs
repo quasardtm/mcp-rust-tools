@@ -50,6 +50,13 @@ impl McpServer {
         &self,
         input: DefinitionInput,
     ) -> std::result::Result<CallToolResult, McpError> {
+        {
+            let session = self.analyzer.lock().await;
+            session
+                .ensure_document(&input.uri)
+                .await
+                .map_err(|err| McpError::internal_error(err.to_string(), None))?;
+        }
         let params = input.to_lsp_params();
         let raw = serde_json::to_value(&params).map_err(|err| {
             McpError::internal_error(
@@ -87,6 +94,13 @@ impl McpServer {
         &self,
         input: ReferencesInput,
     ) -> std::result::Result<CallToolResult, McpError> {
+        {
+            let session = self.analyzer.lock().await;
+            session
+                .ensure_document(&input.uri)
+                .await
+                .map_err(|err| McpError::internal_error(err.to_string(), None))?;
+        }
         let params = input.to_lsp_params();
         let raw = serde_json::to_value(&params).map_err(|err| {
             McpError::internal_error(
@@ -124,6 +138,13 @@ impl McpServer {
         &self,
         input: HoverInput,
     ) -> std::result::Result<CallToolResult, McpError> {
+        {
+            let session = self.analyzer.lock().await;
+            session
+                .ensure_document(&input.uri)
+                .await
+                .map_err(|err| McpError::internal_error(err.to_string(), None))?;
+        }
         let params = input.to_lsp_params();
         let raw = serde_json::to_value(&params).map_err(|err| {
             McpError::internal_error(
@@ -205,12 +226,22 @@ pub fn build_default_config(workspace_root: PathBuf) -> AnalyzerConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lsp_types::Url;
     use tempfile::TempDir;
 
     #[tokio::test]
     async fn definition_tool_returns_locations() {
         let temp_dir = TempDir::new().expect("tempdir");
         let workspace_root = temp_dir.path().to_path_buf();
+        let src_dir = workspace_root.join("src");
+        std::fs::create_dir_all(&src_dir).expect("create src directory");
+        let file_path = src_dir.join("main.rs");
+        std::fs::write(
+            &file_path,
+            "pub fn value() -> u32 { 1 }\n\npub fn call() -> u32 { value() }\n",
+        )
+        .expect("write source");
+        let file_uri = Url::from_file_path(&file_path).expect("uri").to_string();
         let mock_path = create_mock_process_script(temp_dir.path());
         let config = AnalyzerConfig {
             workspace_root,
@@ -220,9 +251,9 @@ mod tests {
         let server = McpServer::from_config(config).await.expect("server");
         let result = server
             .definition(Parameters(DefinitionInput {
-                uri: "file:///src/main.rs".into(),
-                line: 0,
-                character: 0,
+                uri: file_uri.clone(),
+                line: 2,
+                character: 21,
             }))
             .await
             .expect("definition");
