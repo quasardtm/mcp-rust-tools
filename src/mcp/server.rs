@@ -297,7 +297,7 @@ impl McpServer {
     }
 
     #[tool(
-        name = "workspace.resolvePath",
+        name = "workspace_resolve_path",
         description = "Convert between Windows and WSL path formats"
     )]
     async fn resolve_path(
@@ -308,7 +308,7 @@ impl McpServer {
     }
 
     #[tool(
-        name = "ra.control.reload",
+        name = "ra_control_reload",
         description = "Restart the rust-analyzer process managed by this server"
     )]
     async fn reload(

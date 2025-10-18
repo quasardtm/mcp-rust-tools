@@ -90,7 +90,7 @@ impl Default for ResolvePathDirection {
     }
 }
 
-/// `workspace.resolvePath` ツールの入力。
+/// `workspace_resolve_path` ツールの入力。
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq, JsonSchema)]
 #[serde(default)]
 pub struct ResolvePathInput {
@@ -109,7 +109,7 @@ impl Default for ResolvePathInput {
     }
 }
 
-/// `ra.control.reload` ツールの入力。
+/// `ra_control_reload` ツールの入力。
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq, JsonSchema, Default)]
 #[serde(default)]
 pub struct ReloadInput {}

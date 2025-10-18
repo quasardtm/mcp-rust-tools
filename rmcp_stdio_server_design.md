@@ -70,8 +70,8 @@ Codex CLI (WSL) ──(STDIO/JSON-RPC over MCP)──> RMCP Server (WSLプロセ
     - `ra.references`：参照検索  
     - `ra.hover`：ホバー情報  
   - ユーティリティ  
-    - `workspace.resolvePath`：WSL ↔ Windows パス変換  
-    - `ra.control.reload`：rust-analyzer 再起動（将来の復旧手段として設計に残す）
+    - `workspace_resolve_path`：WSL ↔ Windows パス変換  
+    - `ra_control_reload`：rust-analyzer 再起動（将来の復旧手段として設計に残す）
 - **RequestRouter**: ツール毎にパラメータバリデーション → LSP リクエスト発行 → 結果整形を行うレイヤー。
 - **起動戦略**: `ExecutionEnvironment`（WSL / Windows）と `LaunchStrategy`（`rustup` 経由 / 直接コマンド）の 2 軸で構成する。環境は `Auto` 判定で WSL 上実行なら WSL、純 Windows 実行なら Windows を採用する。`LaunchStrategy::Rustup` を既定とし、`rustup run <channel> rust-analyzer(.exe)` を構築する。`components` に `rust-analyzer` が無い場合は起動前チェックでエラーを返し、対処方法を提示する。
 
@@ -153,12 +153,12 @@ Codex CLI (WSL) ──(STDIO/JSON-RPC over MCP)──> RMCP Server (WSLプロセ
 - **戻り値**: `Markdown` または `PlainText` セクション。LSP の `Hover` 構造を MCP 上の `Content::markdown` 等に変換。
 - **補足**: 表示長が大きい場合は先頭数百文字のサマリと全文 URL（`file://`）を別コンテンツとして返す。
 
-### 7.4 `workspace.resolvePath`
+### 7.4 `workspace_resolve_path`
 - **目的**: `/mnt/c/...` ⇄ `C:\...` 変換。Codex のファイル操作と rust-analyzer の LSP 期待値を同期。
 - **引数**: `input: string`, `direction?: "auto"|"to_windows"|"to_wsl"`  
 - **戻り値**: 変換後文字列。変換不可の場合は理由（例: 未知ドライブ）をメッセージ化して返す。
 
-### 7.5 `ra.control.reload`
+### 7.5 `ra_control_reload`
 - **目的**: rust-analyzer セッションを手動で再起動する。異常時の復旧コマンドとして提供。
 - **引数**: なし（内部状態を初期化し、`didOpen` キャッシュを再送信）。
 - **戻り値**: 再起動結果メッセージ（成功時はバージョン情報を含める）。
