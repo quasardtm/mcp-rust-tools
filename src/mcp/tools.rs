@@ -72,6 +72,48 @@ fn default_include_declaration() -> bool {
     true
 }
 
+/// パス変換方向。
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ResolvePathDirection {
+    /// 入力から自動判定する。
+    Auto,
+    /// WSL 形式へ変換する。
+    ToWsl,
+    /// Windows 形式へ変換する。
+    ToWindows,
+}
+
+impl Default for ResolvePathDirection {
+    fn default() -> Self {
+        Self::Auto
+    }
+}
+
+/// `workspace.resolvePath` ツールの入力。
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq, JsonSchema)]
+#[serde(default)]
+pub struct ResolvePathInput {
+    /// 変換対象のパス文字列。
+    pub input: String,
+    /// 変換方向の指定。未指定時は自動判定。
+    pub direction: ResolvePathDirection,
+}
+
+impl Default for ResolvePathInput {
+    fn default() -> Self {
+        Self {
+            input: String::new(),
+            direction: ResolvePathDirection::Auto,
+        }
+    }
+}
+
+/// `ra.control.reload` ツールの入力。
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq, JsonSchema, Default)]
+#[serde(default)]
+pub struct ReloadInput {}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -113,5 +155,20 @@ mod tests {
         let value = serde_json::to_value(&params).expect("serialize");
         assert_eq!(value["position"]["line"], 1);
         assert_eq!(value["position"]["character"], 3);
+    }
+
+    #[test]
+    fn resolve_path_defaults_to_auto_direction() {
+        let json = json!({
+            "input": "C:/dev/project"
+        });
+        let input: ResolvePathInput = serde_json::from_value(json).expect("resolve path");
+        assert_eq!(input.direction, ResolvePathDirection::Auto);
+    }
+
+    #[test]
+    fn reload_input_deserializes_from_empty_object() {
+        let input: ReloadInput = serde_json::from_value(json!({})).expect("reload input");
+        assert_eq!(input, ReloadInput::default());
     }
 }

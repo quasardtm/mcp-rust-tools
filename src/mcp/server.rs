@@ -1,6 +1,9 @@
 //! MCP サーバー本体。AnalyzerSession と MCP の橋渡しを担当する。
 
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use rmcp::{
     ErrorData as McpError, ServerHandler, ServiceExt,
@@ -14,7 +17,11 @@ use tokio::sync::Mutex;
 
 use crate::analyzer::{AnalyzerConfig, AnalyzerSession};
 use crate::lsp::responses::{Hover, HoverContents, Location};
-use crate::mcp::tools::{DefinitionInput, HoverInput, ReferencesInput};
+use crate::mcp::tools::{
+    DefinitionInput, HoverInput, ReferencesInput, ReloadInput, ResolvePathDirection,
+    ResolvePathInput,
+};
+use crate::util::path::{windows_to_wsl, wsl_to_windows};
 
 #[derive(Clone)]
 pub struct McpServer {
@@ -39,6 +46,56 @@ impl McpServer {
             })
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    /// パス変換を実行する。
+    fn convert_path(input: &ResolvePathInput) -> Result<String, String> {
+        let trimmed = input.input.trim();
+        if trimmed.is_empty() {
+            return Err("入力パスが空です".to_string());
+        }
+        match input.direction {
+            ResolvePathDirection::ToWsl => Self::convert_to_wsl(trimmed),
+            ResolvePathDirection::ToWindows => Self::convert_to_windows(trimmed),
+            ResolvePathDirection::Auto => Self::convert_auto(trimmed),
+        }
+    }
+
+    fn convert_auto(input: &str) -> Result<String, String> {
+        if Self::looks_like_wsl(input) {
+            return Self::convert_to_windows(input);
+        }
+        if Self::looks_like_windows(input) {
+            return Self::convert_to_wsl(input);
+        }
+        Self::convert_to_windows(input).or_else(|_| Self::convert_to_wsl(input))
+    }
+
+    fn convert_to_wsl(input: &str) -> Result<String, String> {
+        let path = Path::new(input);
+        windows_to_wsl(path)
+            .map(|converted| converted.to_string_lossy().into_owned())
+            .ok_or_else(|| format!("WSL 形式へ変換できませんでした: {input}"))
+    }
+
+    fn convert_to_windows(input: &str) -> Result<String, String> {
+        let path = Path::new(input);
+        wsl_to_windows(path)
+            .map(|converted| converted.to_string_lossy().into_owned())
+            .ok_or_else(|| format!("Windows 形式へ変換できませんでした: {input}"))
+    }
+
+    fn looks_like_wsl(input: &str) -> bool {
+        input.starts_with("/mnt/")
+    }
+
+    fn looks_like_windows(input: &str) -> bool {
+        let trimmed = input.trim_start_matches('/');
+        let mut chars = trimmed.chars();
+        matches!(
+            (chars.next(), chars.next()),
+            (Some(drive), Some(':')) if drive.is_ascii_alphabetic()
+        )
     }
 
     /// 設定値から MCP サーバーを初期化する。
@@ -159,6 +216,29 @@ impl McpServer {
         };
         Ok(CallToolResult::success(vec![content]))
     }
+
+    async fn handle_resolve_path(
+        &self,
+        input: ResolvePathInput,
+    ) -> std::result::Result<CallToolResult, McpError> {
+        let content = match Self::convert_path(&input) {
+            Ok(path) => Content::text(path),
+            Err(message) => Content::text(message),
+        };
+        Ok(CallToolResult::success(vec![content]))
+    }
+
+    async fn handle_reload(&self) -> std::result::Result<CallToolResult, McpError> {
+        let session = self.analyzer.lock().await;
+        session
+            .reload()
+            .await
+            .map_err(|err| McpError::internal_error(err.to_string(), None))?;
+        drop(session);
+        Ok(CallToolResult::success(vec![Content::text(
+            "rust-analyzer を再起動しました",
+        )]))
+    }
 }
 
 #[tool_router]
@@ -202,6 +282,28 @@ impl McpServer {
     ) -> std::result::Result<CallToolResult, McpError> {
         self.handle_hover(input).await
     }
+
+    #[tool(
+        name = "workspace.resolvePath",
+        description = "Convert between Windows and WSL path formats"
+    )]
+    async fn resolve_path(
+        &self,
+        Parameters(input): Parameters<ResolvePathInput>,
+    ) -> std::result::Result<CallToolResult, McpError> {
+        self.handle_resolve_path(input).await
+    }
+
+    #[tool(
+        name = "ra.control.reload",
+        description = "Restart the rust-analyzer process managed by this server"
+    )]
+    async fn reload(
+        &self,
+        Parameters(_input): Parameters<ReloadInput>,
+    ) -> std::result::Result<CallToolResult, McpError> {
+        self.handle_reload().await
+    }
 }
 
 #[tool_handler]
@@ -227,6 +329,7 @@ mod tests {
     use super::*;
     use crate::analyzer::{ExecutionEnvironment, LauncherConfig, ToolchainConfig};
     use crate::lsp::responses::{Position, Range};
+    use crate::mcp::tools::{ReloadInput, ResolvePathDirection, ResolvePathInput};
     use lsp_types::Url;
     use tempfile::TempDir;
 
@@ -247,6 +350,36 @@ mod tests {
         }];
         let formatted = McpServer::format_locations(&locations);
         assert_eq!(formatted, "1. file:///src/lib.rs:5:8");
+    }
+
+    #[test]
+    fn resolve_path_auto_converts_windows_to_wsl() {
+        let input = ResolvePathInput {
+            input: r"C:\dev\project".into(),
+            direction: ResolvePathDirection::Auto,
+        };
+        let converted = McpServer::convert_path(&input).expect("convert to wsl");
+        assert_eq!(converted, "/mnt/c/dev/project");
+    }
+
+    #[test]
+    fn resolve_path_auto_converts_wsl_to_windows() {
+        let input = ResolvePathInput {
+            input: "/mnt/d/src/lib.rs".into(),
+            direction: ResolvePathDirection::Auto,
+        };
+        let converted = McpServer::convert_path(&input).expect("convert to windows");
+        assert_eq!(converted, r"D:\src\lib.rs");
+    }
+
+    #[test]
+    fn resolve_path_reports_failure_for_unknown_format() {
+        let input = ResolvePathInput {
+            input: "/home/user/project".into(),
+            direction: ResolvePathDirection::Auto,
+        };
+        let error = McpServer::convert_path(&input).expect_err("conversion should fail");
+        assert!(error.contains("変換できません"));
     }
 
     #[tokio::test]
@@ -278,6 +411,31 @@ mod tests {
             .await
             .expect("definition");
         assert!(!result.content.is_empty());
+        server.shutdown().await.expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn reload_tool_restarts_session() {
+        let temp_dir = TempDir::new().expect("tempdir");
+        let workspace_root = temp_dir.path().to_path_buf();
+        let src_dir = workspace_root.join("src");
+        std::fs::create_dir_all(&src_dir).expect("create src directory");
+        std::fs::write(src_dir.join("main.rs"), "fn main() {}").expect("write source");
+        let mock_path = create_mock_process_script(temp_dir.path());
+        let config = AnalyzerConfig {
+            workspace_root,
+            toolchain: ToolchainConfig::default(),
+            launcher: LauncherConfig::direct(ExecutionEnvironment::Wsl, mock_path),
+        };
+        let server = McpServer::from_config(config).await.expect("server");
+        let result = server
+            .reload(Parameters(ReloadInput::default()))
+            .await
+            .expect("reload");
+        assert_eq!(
+            result.content,
+            vec![Content::text("rust-analyzer を再起動しました".to_string())]
+        );
         server.shutdown().await.expect("shutdown");
     }
 
