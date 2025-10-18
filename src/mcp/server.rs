@@ -22,6 +22,7 @@ use crate::mcp::tools::{
     ResolvePathInput,
 };
 use crate::util::path::{windows_to_wsl, wsl_to_windows};
+use serde_json::json;
 
 #[derive(Clone)]
 pub struct McpServer {
@@ -217,15 +218,27 @@ impl McpServer {
         Ok(CallToolResult::success(vec![content]))
     }
 
+    fn build_resolve_path_payload(result: Result<String, String>) -> serde_json::Value {
+        match result {
+            Ok(path) => json!({
+                "status": "ok",
+                "path": path,
+            }),
+            Err(message) => json!({
+                "status": "error",
+                "message": message,
+            }),
+        }
+    }
+
     async fn handle_resolve_path(
         &self,
         input: ResolvePathInput,
     ) -> std::result::Result<CallToolResult, McpError> {
-        let content = match Self::convert_path(&input) {
-            Ok(path) => Content::text(path),
-            Err(message) => Content::text(message),
-        };
-        Ok(CallToolResult::success(vec![content]))
+        let payload = Self::build_resolve_path_payload(Self::convert_path(&input));
+        Ok(CallToolResult::success(vec![Content::text(
+            payload.to_string(),
+        )]))
     }
 
     async fn handle_reload(&self) -> std::result::Result<CallToolResult, McpError> {
@@ -331,6 +344,7 @@ mod tests {
     use crate::lsp::responses::{Position, Range};
     use crate::mcp::tools::{ReloadInput, ResolvePathDirection, ResolvePathInput};
     use lsp_types::Url;
+    use serde_json::Value;
     use tempfile::TempDir;
 
     #[test]
@@ -380,6 +394,20 @@ mod tests {
         };
         let error = McpServer::convert_path(&input).expect_err("conversion should fail");
         assert!(error.contains("変換できません"));
+    }
+
+    #[test]
+    fn resolve_path_payload_marks_success() {
+        let payload = McpServer::build_resolve_path_payload(Ok("/mnt/c/dev".into()));
+        assert_eq!(payload["status"], Value::String("ok".into()));
+        assert_eq!(payload["path"], Value::String("/mnt/c/dev".into()));
+    }
+
+    #[test]
+    fn resolve_path_payload_marks_error() {
+        let payload = McpServer::build_resolve_path_payload(Err("失敗".into()));
+        assert_eq!(payload["status"], Value::String("error".into()));
+        assert_eq!(payload["message"], Value::String("失敗".into()));
     }
 
     #[tokio::test]
