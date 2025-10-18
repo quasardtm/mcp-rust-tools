@@ -10,16 +10,18 @@ use crate::lsp::requests;
 pub struct DefinitionInput {
     /// 解析対象の URI。
     pub uri: String,
-    /// 行番号（0 始まり）。
+    /// 行番号（1 始まり）。
     pub line: u32,
-    /// 桁番号（0 始まり）。
+    /// 桁番号（1 始まり）。
     pub character: u32,
 }
 
 impl DefinitionInput {
     /// LSP パラメータへ変換する。
     pub fn to_lsp_params(&self) -> requests::DefinitionParams {
-        requests::definition_params(&self.uri, self.line, self.character)
+        let line = self.line.saturating_sub(1);
+        let character = self.character.saturating_sub(1);
+        requests::definition_params(&self.uri, line, character)
     }
 }
 
@@ -28,9 +30,9 @@ impl DefinitionInput {
 pub struct ReferencesInput {
     /// 対象 URI。
     pub uri: String,
-    /// 行番号。
+    /// 行番号（1 始まり）。
     pub line: u32,
-    /// 桁番号。
+    /// 桁番号（1 始まり）。
     pub character: u32,
     /// 宣言を含めるかどうか。
     #[serde(default = "default_include_declaration")]
@@ -40,12 +42,9 @@ pub struct ReferencesInput {
 impl ReferencesInput {
     /// LSP パラメータへ変換する。
     pub fn to_lsp_params(&self) -> requests::ReferencesParams {
-        requests::references_params(
-            &self.uri,
-            self.line,
-            self.character,
-            self.include_declaration,
-        )
+        let line = self.line.saturating_sub(1);
+        let character = self.character.saturating_sub(1);
+        requests::references_params(&self.uri, line, character, self.include_declaration)
     }
 }
 
@@ -54,16 +53,18 @@ impl ReferencesInput {
 pub struct HoverInput {
     /// 対象 URI。
     pub uri: String,
-    /// 行番号。
+    /// 行番号（1 始まり）。
     pub line: u32,
-    /// 桁番号。
+    /// 桁番号（1 始まり）。
     pub character: u32,
 }
 
 impl HoverInput {
     /// LSP パラメータへ変換する。
     pub fn to_lsp_params(&self) -> requests::HoverParams {
-        requests::hover_params(&self.uri, self.line, self.character)
+        let line = self.line.saturating_sub(1);
+        let character = self.character.saturating_sub(1);
+        requests::hover_params(&self.uri, line, character)
     }
 }
 
@@ -86,16 +87,16 @@ mod tests {
         let params = input.to_lsp_params();
         let value = serde_json::to_value(&params).expect("serialize");
         assert_eq!(value["textDocument"]["uri"], "file:///src/main.rs");
-        assert_eq!(value["position"]["line"], 5);
-        assert_eq!(value["position"]["character"], 12);
+        assert_eq!(value["position"]["line"], 4);
+        assert_eq!(value["position"]["character"], 11);
     }
 
     #[test]
     fn references_input_defaults_include_declaration() {
         let input_json = json!({
             "uri": "file:///src/lib.rs",
-            "line": 0,
-            "character": 0
+            "line": 1,
+            "character": 1
         });
         let input: ReferencesInput = serde_json::from_value(input_json).expect("references");
         assert!(input.include_declaration);
@@ -105,8 +106,8 @@ mod tests {
     fn hover_input_serializes_to_position() {
         let input = HoverInput {
             uri: "file:///src/lib.rs".into(),
-            line: 1,
-            character: 3,
+            line: 2,
+            character: 4,
         };
         let params = input.to_lsp_params();
         let value = serde_json::to_value(&params).expect("serialize");

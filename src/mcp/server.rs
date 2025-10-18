@@ -23,6 +23,24 @@ pub struct McpServer {
 }
 
 impl McpServer {
+    /// LSP `Location` の一覧を 1 始まりの行・桁に整形する。
+    fn format_locations(locations: &[Location]) -> String {
+        locations
+            .iter()
+            .enumerate()
+            .map(|(idx, loc)| {
+                format!(
+                    "{}. {}:{}:{}",
+                    idx + 1,
+                    loc.uri,
+                    loc.range.start.line + 1,
+                    loc.range.start.character + 1
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
     /// 設定値から MCP サーバーを初期化する。
     pub async fn from_config(config: AnalyzerConfig) -> crate::Result<Self> {
         let session = AnalyzerSession::start(config).await?;
@@ -72,20 +90,7 @@ impl McpServer {
         let output = if locations.is_empty() {
             "定義が見つかりません".to_string()
         } else {
-            locations
-                .iter()
-                .enumerate()
-                .map(|(idx, loc)| {
-                    format!(
-                        "{}. {}:{}:{}",
-                        idx + 1,
-                        loc.uri,
-                        loc.range.start.line + 1,
-                        loc.range.start.character + 1
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join("\n")
+            Self::format_locations(&locations)
         };
         Ok(CallToolResult::success(vec![Content::text(output)]))
     }
@@ -116,20 +121,7 @@ impl McpServer {
         let output = if locations.is_empty() {
             "参照は見つかりませんでした".to_string()
         } else {
-            locations
-                .iter()
-                .enumerate()
-                .map(|(idx, loc)| {
-                    format!(
-                        "{}. {}:{}:{}",
-                        idx + 1,
-                        loc.uri,
-                        loc.range.start.line + 1,
-                        loc.range.start.character + 1
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join("\n")
+            Self::format_locations(&locations)
         };
         Ok(CallToolResult::success(vec![Content::text(output)]))
     }
@@ -223,8 +215,28 @@ pub fn build_default_config(workspace_root: PathBuf) -> crate::Result<AnalyzerCo
 mod tests {
     use super::*;
     use crate::analyzer::{ExecutionEnvironment, LauncherConfig, ToolchainConfig};
+    use crate::lsp::responses::{Position, Range};
     use lsp_types::Url;
     use tempfile::TempDir;
+
+    #[test]
+    fn format_locations_returns_numbered_entries() {
+        let locations = vec![Location {
+            uri: "file:///src/lib.rs".into(),
+            range: Range {
+                start: Position {
+                    line: 4,
+                    character: 7,
+                },
+                end: Position {
+                    line: 4,
+                    character: 12,
+                },
+            },
+        }];
+        let formatted = McpServer::format_locations(&locations);
+        assert_eq!(formatted, "1. file:///src/lib.rs:5:8");
+    }
 
     #[tokio::test]
     async fn definition_tool_returns_locations() {

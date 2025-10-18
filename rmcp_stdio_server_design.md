@@ -137,19 +137,19 @@ Codex CLI (WSL) ──(STDIO/JSON-RPC over MCP)──> RMCP Server (WSLプロセ
 - **目的**: 指定位置（ファイル + 行・列）から定義先ロケーションを取得する。  
 - **引数**:
   - `uri: string`（`file://` またはパス文字列。WSL/Windows に応じて変換）
-  - `line: number`, `character: number`
+  - `line: number`, `character: number`（いずれも 1 始まりで受け取り、内部で LSP 仕様に合わせて 0 始まりへ正規化）
 - **戻り値**: `{ uri, range: { start: {line, character}, end: {...} } }[]`
 - **補足**: 複数候補が返る場合は Codex で選択できるよう、順位付け情報（`is_primary` フラグ）を付加することを検討。
 
 ### 7.2 `ra.references`
 - **目的**: シンボルの参照箇所を列挙する。  
-- **引数**: `uri`, `line`, `character`, `include_declaration?: bool`（既定 `true`）  
+- **引数**: `uri`, `line`, `character`, `include_declaration?: bool`（既定 `true`。`line` と `character` は 1 始まりとして受け付け、内部で 0 始まりへ変換）  
 - **戻り値**: 参照ロケーション配列。多数発生時に備え、最大件数（例: 512 件）を設定し、超過時は注記を返す。
 - **補足**: Codex での後段処理を容易にするため、同一ファイル内はまとめて返す（ファイル→行リスト構造）。
 
 ### 7.3 `ra.hover`
 - **目的**: 型情報・ドキュメント抜粋を取得する。  
-- **引数**: `uri`, `line`, `character`  
+- **引数**: `uri`, `line`, `character`（1 始まり入力を受け、0 始まりへ正規化）  
 - **戻り値**: `Markdown` または `PlainText` セクション。LSP の `Hover` 構造を MCP 上の `Content::markdown` 等に変換。
 - **補足**: 表示長が大きい場合は先頭数百文字のサマリと全文 URL（`file://`）を別コンテンツとして返す。
 
