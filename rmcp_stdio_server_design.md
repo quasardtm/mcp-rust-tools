@@ -73,10 +73,15 @@ Codex CLI (WSL) ──(STDIO/JSON-RPC over MCP)──> RMCP Server (WSLプロセ
     - `workspace.resolvePath`：WSL ↔ Windows パス変換  
     - `ra.control.reload`：rust-analyzer 再起動（将来の復旧手段として設計に残す）
 - **RequestRouter**: ツール毎にパラメータバリデーション → LSP リクエスト発行 → 結果整形を行うレイヤー。
-- **起動戦略**: `rust-toolchain.toml` を読み、`rustup run <channel> rust-analyzer` を既定とする。  
-  `components` に `rust-analyzer` が無い場合は起動前チェックで `MissingComponent` エラーを返し、Codex に対して対処方法を提示する。
+- **起動戦略**: `ExecutionEnvironment`（WSL / Windows）と `LaunchStrategy`（`rustup` 経由 / 直接コマンド）の 2 軸で構成する。環境は `Auto` 判定で WSL 上実行なら WSL、純 Windows 実行なら Windows を採用する。`LaunchStrategy::Rustup` を既定とし、`rustup run <channel> rust-analyzer(.exe)` を構築する。`components` に `rust-analyzer` が無い場合は起動前チェックでエラーを返し、対処方法を提示する。
 
-### 4.2 rust-analyzer サブプロセス管理
+### 4.2 起動設定（環境・戦略）
+- **環境判定**: `AnalyzerConfig::from_env(workspace_root)` が起動時に `MCP_RUST_TOOLS_RA_ENV` を読み取り、`"wsl"` / `"windows"` を明示指定できる。未設定または `"auto"` の場合はプロセスが WSL 上かどうかを判定し、WSL であれば WSL 環境、そうでなければ Windows 環境を採用する。
+- **起動戦略**: `MCP_RUST_TOOLS_RA_STRATEGY` で `"rustup"` / `"direct"` を選択する。既定は `"rustup"` で、`MCP_RUST_TOOLS_RUSTUP_PATH`（未指定時は `rustup` もしくは `rustup.exe`）を用いて `rustup run <channel> rust-analyzer(.exe)` を構築する。`"direct"` を選ぶ場合は `MCP_RUST_TOOLS_DIRECT_PATH` に起動したいコマンド（モック LSP など）を必ず指定する。
+- **責務分担**: `ExecutionEnvironment` は `/mnt/<drive>` ⇔ `D:\` のパス変換や `rust-analyzer.exe` の拡張子切替を担当し、`LaunchStrategy` は `rustup` 経由実行か直接実行かを切り替える。`LaunchStrategy::Direct` では toolchain の channel 参照を行わず、指定コマンドをそのまま起動する。
+- **バリデーション**: `AnalyzerConfig::validate` は環境変数から得た設定を検証し、存在しないパスや実行権限不足を事前に検出する。`rustup` 戦略では `rust-toolchain.toml` の `components` に `rust-analyzer` が含まれていることを確認し、欠如時はエラーとする。
+
+### 4.3 rust-analyzer サブプロセス管理
 - **起動**: tokio の `Command` で `stdin/stdout` をパイプ接続。Windows 実行モードでは PowerShell 経由起動に切替。  
 - **初期化フロー**: 起動直後に `initialize` → `initialized` → 必要な文書の `didOpen`/`didChange` を同期的に完了させ、MCP ツール実行前に `AnalyzerSession::wait_ready()` を通過させる。
 - **ドキュメントキャッシュ**: LSP 仕様上 `didOpen` → `didClose` がペアになることに注意し、`HashSet` でオープンドキュメントを追跡し重複通知を避ける。
@@ -84,13 +89,13 @@ Codex CLI (WSL) ──(STDIO/JSON-RPC over MCP)──> RMCP Server (WSLプロセ
 - **再起動ポリシー**: 異常終了・ハング時は **指数バックオフ**で再起動。連続失敗は上限回数を設定し、MCP エラーで Codex に報告する。
 - **ログ**: 起動コマンド・toolchain・バージョン・作業ディレクトリ・stderr を構造化ログとして出力（WSL/Windows いずれのモードでも共通）。
 
-### 4.3 WSL ⇄ Windows ブリッジ（オプション B）
+### 4.4 WSL ⇄ Windows ブリッジ（オプション B）
 - **起動ヘルパー**（例: `ra-launcher.ps1`）：Windows 側で `rustup run <channel> rust-analyzer` を起動し、**標準入出力を WSL に転送**。  
 - **WSL からの実行**: `powershell.exe -NoProfile -ExecutionPolicy Bypass -File <mnt-path-to>/ra-launcher.ps1 --channel <channel> --workspace <path>`  
 - **パス変換**: `C:\path\to\repo` ⇄ `/mnt/c/path/to/repo` を双方向に変換するユーティリティを MCP ツールとして提供。
 - **環境セットアップ**: `RUSTUP_HOME`・`CARGO_HOME` を Windows 側 toolchain に合わせて PowerShell スクリプト内で設定。`rust-toolchain.toml` チャンネルを引数で渡し、WSL からの起動時に整合性を確保する。
 
-### 4.4 AnalyzerSession API（内部設計）
+### 4.5 AnalyzerSession API（内部設計）
 - `AnalyzerSession::start(config) -> Result<Self>`：toolchain 解決 → rust-analyzer 起動 → `initialize` 完了までを同期的に実施。
 - `AnalyzerSession::request(method, params) -> Result<Value>`：JSON-RPC メッセージを生成し、`Content-Length` ヘッダー付きで送信。応答読み込みは `expected_id` でフィルタ。
 - `AnalyzerSession::ensure_document(uri, path)`：`didOpen`・`didChange` を送信し、開いたファイルをキャッシュ。`language-server-mcp-rs` の実装を参考に、`HashSet` 管理を導入。
@@ -101,29 +106,16 @@ Codex CLI (WSL) ──(STDIO/JSON-RPC over MCP)──> RMCP Server (WSLプロセ
 
 ## 5. 設定（MCP 側 JSON 例）
 
-`mcp-rust-tools` の設定（環境変数 or TOML）は MVP では起動時読み込みのみを想定し、将来的に MCP ツールで変更できる余地を残す。
+`mcp-rust-tools` の設定は MVP では環境変数を中心に行い、将来的に MCP ツールで変更できる余地を残す。主要な環境変数は次のとおり。
 
-```toml
-# mcp-rust-tools.toml
-[server]
-transport = "stdio"
+| 変数名 | 既定値 | 意味 |
+| --- | --- | --- |
+| `MCP_RUST_TOOLS_RA_ENV` | `auto` | `wsl` / `windows` を明示指定。`auto` はプロセスが WSL 上で動いているかを判定して切替える。 |
+| `MCP_RUST_TOOLS_RA_STRATEGY` | `rustup` | `rustup` 経由で起動するか、`direct` で任意コマンドを実行するかを選択。 |
+| `MCP_RUST_TOOLS_RUSTUP_PATH` | `rustup` または `rustup.exe` | `rustup` 戦略時に使用する実行ファイル。フルパス指定も可能。 |
+| `MCP_RUST_TOOLS_DIRECT_PATH` | なし | `direct` 戦略時に実行するコマンド。モック LSP などテスト用途で使用。 |
 
-[workspace]
-# Codex が開く既定ワークスペース
-root = "/workspaces/ckmb"  # or "C:\\dev\\ckmb"
-
-[toolchain]
-# rust-toolchain.toml のあるディレクトリ（通常は workspace.root と同じ）
-detect_from = "/workspaces/ckmb"
-# 明示上書き（未設定なら detect_from から自動検出）
-channel = ""  # 例: "nightly-2025-10-01"
-
-[launcher]
-# "wsl" | "windows"
-mode = "wsl"
-# Windows 実行に切替える場合のスクリプトパス（WSLから/mnt/c/で参照）
-windows_launcher = "/mnt/c/dev/tools/ra-launcher.ps1"
-```
+上記に加えて、ワークスペースルートや追加設定を TOML で補助することも可能だが、既定では発見した `rust-toolchain.toml` を尊重する運用とする。
 
 ---
 
@@ -145,19 +137,19 @@ windows_launcher = "/mnt/c/dev/tools/ra-launcher.ps1"
 - **目的**: 指定位置（ファイル + 行・列）から定義先ロケーションを取得する。  
 - **引数**:
   - `uri: string`（`file://` またはパス文字列。WSL/Windows に応じて変換）
-  - `line: number`, `character: number`
+  - `line: number`, `character: number`（いずれも 1 始まりで受け取り、内部で LSP 仕様に合わせて 0 始まりへ正規化）
 - **戻り値**: `{ uri, range: { start: {line, character}, end: {...} } }[]`
 - **補足**: 複数候補が返る場合は Codex で選択できるよう、順位付け情報（`is_primary` フラグ）を付加することを検討。
 
 ### 7.2 `ra.references`
 - **目的**: シンボルの参照箇所を列挙する。  
-- **引数**: `uri`, `line`, `character`, `include_declaration?: bool`（既定 `true`）  
+- **引数**: `uri`, `line`, `character`, `include_declaration?: bool`（既定 `true`。`line` と `character` は 1 始まりとして受け付け、内部で 0 始まりへ変換）  
 - **戻り値**: 参照ロケーション配列。多数発生時に備え、最大件数（例: 512 件）を設定し、超過時は注記を返す。
 - **補足**: Codex での後段処理を容易にするため、同一ファイル内はまとめて返す（ファイル→行リスト構造）。
 
 ### 7.3 `ra.hover`
 - **目的**: 型情報・ドキュメント抜粋を取得する。  
-- **引数**: `uri`, `line`, `character`  
+- **引数**: `uri`, `line`, `character`（1 始まり入力を受け、0 始まりへ正規化）  
 - **戻り値**: `Markdown` または `PlainText` セクション。LSP の `Hover` 構造を MCP 上の `Content::markdown` 等に変換。
 - **補足**: 表示長が大きい場合は先頭数百文字のサマリと全文 URL（`file://`）を別コンテンツとして返す。
 
