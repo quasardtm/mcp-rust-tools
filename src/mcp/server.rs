@@ -170,7 +170,10 @@ impl McpServer {
         }
     }
 
-    #[tool(name = "ra_definition", description = "Go to definition")]
+    #[tool(
+        name = "ra_definition",
+        description = "Locate the definition for a file URI and 1-based line/character position"
+    )]
     async fn definition(
         &self,
         Parameters(input): Parameters<DefinitionInput>,
@@ -178,7 +181,10 @@ impl McpServer {
         self.handle_definition(input).await
     }
 
-    #[tool(name = "ra_references", description = "Find references")]
+    #[tool(
+        name = "ra_references",
+        description = "List references for a file URI and 1-based line/character position"
+    )]
     async fn references(
         &self,
         Parameters(input): Parameters<ReferencesInput>,
@@ -186,7 +192,10 @@ impl McpServer {
         self.handle_references(input).await
     }
 
-    #[tool(name = "ra_hover", description = "Hover information")]
+    #[tool(
+        name = "ra_hover",
+        description = "Fetch hover information for a file URI and 1-based line/character position"
+    )]
     async fn hover(
         &self,
         Parameters(input): Parameters<HoverInput>,
@@ -199,7 +208,9 @@ impl McpServer {
 impl ServerHandler for McpServer {
     fn get_info(&self) -> ServerInfo {
         ServerInfo {
-            instructions: Some("Rust Analyzer MCP bridge".into()),
+            instructions: Some(
+                "MCP server that exposes rust-analyzer capabilities. Configure the workspace root, then call tools with file URIs and 1-based positions. The server automatically reads rust-toolchain.toml and launches the matching rust-analyzer.".into(),
+            ),
             capabilities: ServerCapabilities::builder().enable_tools().build(),
             ..Default::default()
         }
