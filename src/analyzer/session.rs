@@ -82,11 +82,11 @@ impl AnalyzerSession {
         session
             .spawn_process()
             .await
-            .map_err(|err| Error::Analyzer(format!("プロセス起動に失敗しました: {err}")))?;
+            .map_err(|err| Error::Analyzer(format!("failed to launch process: {err}")))?;
         session
             .perform_initialize()
             .await
-            .map_err(|err| Error::Analyzer(format!("initialize に失敗しました: {err}")))?;
+            .map_err(|err| Error::Analyzer(format!("failed to complete initialize: {err}")))?;
         {
             let mut status = session.status.lock().await;
             *status = AnalyzerStatus::Ready;
@@ -119,7 +119,7 @@ impl AnalyzerSession {
     pub async fn ensure_document(&self, uri: &str) -> Result<()> {
         let path = self
             .uri_to_path(uri)
-            .ok_or_else(|| Error::Analyzer(format!("URI をパスに変換できませんでした: {uri}")))?;
+            .ok_or_else(|| Error::Analyzer(format!("failed to convert URI into a path: {uri}")))?;
 
         {
             let opened = self.opened_documents.lock().await;
@@ -130,11 +130,11 @@ impl AnalyzerSession {
 
         let text = tokio::fs::read_to_string(&path)
             .await
-            .map_err(|err| Error::Analyzer(format!("ファイルの読み込みに失敗しました: {err}")))?;
+            .map_err(|err| Error::Analyzer(format!("failed to read file: {err}")))?;
 
         let server_url = self
             .path_to_server_url(&path)
-            .map_err(|err| Error::Analyzer(format!("URI の算出に失敗しました: {err}")))?;
+            .map_err(|err| Error::Analyzer(format!("failed to compute URI: {err}")))?;
         let server_url_string = server_url.to_string();
 
         let params = DidOpenTextDocumentParams {
@@ -154,7 +154,7 @@ impl AnalyzerSession {
         self.send_notification(
             "textDocument/didOpen",
             serde_json::to_value(&params).map_err(|err| {
-                Error::Analyzer(format!("didOpen のシリアライズに失敗しました: {err}"))
+                Error::Analyzer(format!("failed to serialize didOpen request: {err}"))
             })?,
         )
         .await?;
@@ -193,7 +193,7 @@ impl AnalyzerSession {
             let response = self
                 .send_request(request)
                 .await
-                .map_err(|err| Error::Analyzer(format!("リクエスト送信に失敗しました: {err}")))?;
+                .map_err(|err| Error::Analyzer(format!("failed to send request: {err}")))?;
 
             if let Some(error) = response.get("error") {
                 if Self::is_content_modified_error(error) && attempt < MAX_RETRIES {
@@ -203,9 +203,9 @@ impl AnalyzerSession {
                 return Err(Error::Analyzer(format!("rust-analyzer error: {error}")));
             }
 
-            let result = response
-                .get("result")
-                .ok_or_else(|| Error::Analyzer("レスポンスに result が存在しません".into()))?;
+            let result = response.get("result").ok_or_else(|| {
+                Error::Analyzer("response does not contain a result field".into())
+            })?;
             let converted_result = self.convert_result_from_server(method, result.clone())?;
             if let Some(path) = doc_path.as_ref()
                 && !self.is_document_ready(path).await
@@ -216,12 +216,11 @@ impl AnalyzerSession {
                     .await?;
                 continue;
             }
-            return serde_json::from_value(converted_result).map_err(|err| {
-                Error::Analyzer(format!("レスポンスのパースに失敗しました: {err}"))
-            });
+            return serde_json::from_value(converted_result)
+                .map_err(|err| Error::Analyzer(format!("failed to parse response: {err}")));
         }
         Err(Error::Analyzer(
-            "rust-analyzer からのレスポンス取得に失敗しました (リトライ上限)".into(),
+            "failed to obtain response from rust-analyzer (retry limit reached)".into(),
         ))
     }
 
@@ -287,7 +286,7 @@ impl AnalyzerSession {
 
         if timeout(limit, notify.notified()).await.is_err() {
             eprintln!(
-                "[rust-analyzer] publishDiagnostics タイムアウト: {}",
+                "[rust-analyzer] publishDiagnostics timed out: {}",
                 path.display()
             );
         }
@@ -353,7 +352,7 @@ impl AnalyzerSession {
         if let Some(child) = child_lock.as_mut() {
             child.start_kill().map_err(|err| {
                 Error::Analyzer(format!(
-                    "rust-analyzer の終了シグナル送信に失敗しました: {err}"
+                    "failed to send termination signal to rust-analyzer: {err}"
                 ))
             })?;
         }
@@ -370,10 +369,10 @@ impl AnalyzerSession {
         }
         self.spawn_process()
             .await
-            .map_err(|err| Error::Analyzer(format!("再起動に失敗しました: {err}")))?;
-        self.perform_initialize().await.map_err(|err| {
-            Error::Analyzer(format!("再起動後の initialize に失敗しました: {err}"))
-        })?;
+            .map_err(|err| Error::Analyzer(format!("failed to restart session: {err}")))?;
+        self.perform_initialize()
+            .await
+            .map_err(|err| Error::Analyzer(format!("failed to initialize after restart: {err}")))?;
         {
             let mut status = self.status.lock().await;
             *status = AnalyzerStatus::Ready;
@@ -405,18 +404,18 @@ impl AnalyzerSession {
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
-        let mut child = command.spawn().map_err(|err| {
-            Error::Analyzer(format!("rust-analyzer の spawn に失敗しました: {err}"))
-        })?;
+        let mut child = command
+            .spawn()
+            .map_err(|err| Error::Analyzer(format!("failed to spawn rust-analyzer: {err}")))?;
 
         let stdin = child
             .stdin
             .take()
-            .ok_or_else(|| Error::Analyzer("rust-analyzer stdin の取得に失敗しました".into()))?;
+            .ok_or_else(|| Error::Analyzer("failed to acquire rust-analyzer stdin".into()))?;
         let stdout = child
             .stdout
             .take()
-            .ok_or_else(|| Error::Analyzer("rust-analyzer stdout の取得に失敗しました".into()))?;
+            .ok_or_else(|| Error::Analyzer("failed to acquire rust-analyzer stdout".into()))?;
 
         {
             let mut writer = self.writer.lock().await;
@@ -442,7 +441,7 @@ impl AnalyzerSession {
                         }
                         Err(err) => {
                             eprintln!(
-                                "[rust-analyzer][{}] stderr 読み取りに失敗しました: {err}",
+                                "[rust-analyzer][{}] failed to read stderr: {err}",
                                 workspace.display()
                             );
                             break;
@@ -521,7 +520,7 @@ impl AnalyzerSession {
         self.path_for_server(&self.config.workspace_root)
             .map_err(|err| {
                 Error::Config(format!(
-                    "Windows 環境で実行するには、パス変換が必要です: {err}"
+                    "running in a Windows environment requires path conversion: {err}"
                 ))
             })
     }
@@ -539,7 +538,7 @@ impl AnalyzerSession {
         }
         let path_str = path.to_str().ok_or_else(|| {
             Error::Analyzer(format!(
-                "パスに非 UTF-8 文字が含まれており変換できません: {}",
+                "path contains non UTF-8 characters and cannot be converted: {}",
                 path.display()
             ))
         })?;
@@ -547,7 +546,7 @@ impl AnalyzerSession {
             return Ok(PathBuf::from(path_str));
         }
         Err(Error::Analyzer(format!(
-            "Windows rust-analyzer 用にパスを変換できません: {}",
+            "failed to convert path for Windows rust-analyzer: {}",
             path.display()
         )))
     }
@@ -557,7 +556,7 @@ impl AnalyzerSession {
             let server_path = self.path_for_server(path)?;
             let path_str = server_path.to_str().ok_or_else(|| {
                 Error::Analyzer(format!(
-                    "ファイルパスに非 UTF-8 文字が含まれているため URI を生成できません: {}",
+                    "file path contains non UTF-8 characters and cannot produce a URI: {}",
                     server_path.display()
                 ))
             })?;
@@ -571,13 +570,12 @@ impl AnalyzerSession {
             let encoded = utf8_percent_encode(trimmed, WINDOWS_URI_ENCODE).to_string();
             let prefix = if is_unc { "file://" } else { "file:///" };
             let uri = format!("{prefix}{encoded}");
-            return Url::parse(&uri).map_err(|err| {
-                Error::Analyzer(format!("URI の構築に失敗しました ({uri}): {err}"))
-            });
+            return Url::parse(&uri)
+                .map_err(|err| Error::Analyzer(format!("failed to build URI ({uri}): {err}")));
         }
         Url::from_file_path(path).map_err(|_| {
             Error::Analyzer(format!(
-                "ファイルパスを URI に変換できません: {}",
+                "failed to convert file path to URI: {}",
                 path.display()
             ))
         })
@@ -618,7 +616,7 @@ impl AnalyzerSession {
             None => return Ok(()),
         };
         let client_path = self.uri_to_path(uri_str).ok_or_else(|| {
-            Error::Analyzer(format!("URI をパスに変換できませんでした: {uri_str}"))
+            Error::Analyzer(format!("failed to convert URI into a path: {uri_str}"))
         })?;
         let server_url = self.path_to_server_url(&client_path)?;
         *uri_value = Value::String(server_url.to_string());
@@ -639,16 +637,13 @@ impl AnalyzerSession {
         }
         match method {
             "textDocument/definition" | "textDocument/references" => {
-                let mut locations: Vec<Location> =
-                    serde_json::from_value(result.clone()).map_err(|err| {
-                        Error::Analyzer(format!("レスポンスのパースに失敗しました: {err}"))
-                    })?;
+                let mut locations: Vec<Location> = serde_json::from_value(result.clone())
+                    .map_err(|err| Error::Analyzer(format!("failed to parse response: {err}")))?;
                 for location in &mut locations {
                     self.rewrite_location_uri(location)?;
                 }
-                serde_json::to_value(locations).map_err(|err| {
-                    Error::Internal(format!("レスポンスのシリアライズに失敗しました: {err}"))
-                })
+                serde_json::to_value(locations)
+                    .map_err(|err| Error::Internal(format!("failed to serialize response: {err}")))
             }
             _ => Ok(result),
         }
@@ -662,7 +657,7 @@ impl AnalyzerSession {
         if let Some(wsl_path) = windows_to_wsl(&path) {
             let uri = Url::from_file_path(&wsl_path).map_err(|_| {
                 Error::Analyzer(format!(
-                    "Location パスを URI に変換できません: {}",
+                    "failed to convert location path to URI: {}",
                     wsl_path.display()
                 ))
             })?;
@@ -678,9 +673,9 @@ impl AnalyzerSession {
         }
 
         let workspace = &self.config.workspace_root;
-        let workspace_uri = self.path_to_server_url(workspace).map_err(|err| {
-            Error::Analyzer(format!("ワークスペース URI の算出に失敗しました: {err}"))
-        })?;
+        let workspace_uri = self
+            .path_to_server_url(workspace)
+            .map_err(|err| Error::Analyzer(format!("failed to compute workspace URI: {err}")))?;
         let workspace_name = workspace
             .file_name()
             .and_then(|n| n.to_str())
@@ -721,31 +716,31 @@ impl AnalyzerSession {
         let id = request
             .get("id")
             .and_then(|v| v.as_i64())
-            .ok_or_else(|| Error::Analyzer("リクエストに id が含まれていません".into()))?;
+            .ok_or_else(|| Error::Analyzer("request does not include an id".into()))?;
         self.send_message(&request).await?;
         self.read_response(id).await
     }
 
     async fn send_message(&self, message: &Value) -> Result<()> {
         let payload = serde_json::to_string(message)
-            .map_err(|err| Error::Internal(format!("JSON のシリアライズに失敗しました: {err}")))?;
+            .map_err(|err| Error::Internal(format!("failed to serialize JSON: {err}")))?;
         let header = format!("Content-Length: {}\r\n\r\n", payload.len());
         let mut writer = self.writer.lock().await;
         let writer = writer
             .as_mut()
-            .ok_or_else(|| Error::Analyzer("rust-analyzer stdin が利用できません".into()))?;
+            .ok_or_else(|| Error::Analyzer("rust-analyzer stdin is unavailable".into()))?;
         writer
             .write_all(header.as_bytes())
             .await
-            .map_err(|err| Error::Analyzer(format!("ヘッダー書き込みに失敗しました: {err}")))?;
+            .map_err(|err| Error::Analyzer(format!("failed to write header: {err}")))?;
         writer
             .write_all(payload.as_bytes())
             .await
-            .map_err(|err| Error::Analyzer(format!("ボディ書き込みに失敗しました: {err}")))?;
+            .map_err(|err| Error::Analyzer(format!("failed to write body: {err}")))?;
         writer
             .flush()
             .await
-            .map_err(|err| Error::Analyzer(format!("フラッシュに失敗しました: {err}")))?;
+            .map_err(|err| Error::Analyzer(format!("failed to flush writer: {err}")))?;
         Ok(())
     }
 
@@ -776,7 +771,7 @@ impl AnalyzerSession {
         let mut reader = self.reader.lock().await;
         let reader = reader
             .as_mut()
-            .ok_or_else(|| Error::Analyzer("rust-analyzer stdout が利用できません".into()))?;
+            .ok_or_else(|| Error::Analyzer("rust-analyzer stdout is unavailable".into()))?;
 
         let mut content_length: Option<usize> = None;
         loop {
@@ -784,9 +779,9 @@ impl AnalyzerSession {
             let bytes = reader
                 .read_line(&mut header_line)
                 .await
-                .map_err(|err| Error::Analyzer(format!("ヘッダー読み取りに失敗しました: {err}")))?;
+                .map_err(|err| Error::Analyzer(format!("failed to read header: {err}")))?;
             if bytes == 0 {
-                return Err(Error::Analyzer("rust-analyzer が終了しました".into()));
+                return Err(Error::Analyzer("rust-analyzer has exited".into()));
             }
             let trimmed = header_line.trim_end();
             if trimmed.is_empty() {
@@ -794,21 +789,21 @@ impl AnalyzerSession {
             }
             if let Some(value) = trimmed.strip_prefix("Content-Length:") {
                 let len = value.trim().parse::<usize>().map_err(|err| {
-                    Error::Analyzer(format!("Content-Length の解析に失敗しました: {err}"))
+                    Error::Analyzer(format!("failed to parse Content-Length: {err}"))
                 })?;
                 content_length = Some(len);
             }
         }
 
         let length = content_length
-            .ok_or_else(|| Error::Analyzer("Content-Length ヘッダーが不足しています".into()))?;
+            .ok_or_else(|| Error::Analyzer("Content-Length header is missing".into()))?;
         let mut buffer = vec![0u8; length];
         reader
             .read_exact(&mut buffer)
             .await
-            .map_err(|err| Error::Analyzer(format!("ボディ読み取りに失敗しました: {err}")))?;
+            .map_err(|err| Error::Analyzer(format!("failed to read body: {err}")))?;
         let message: Value = serde_json::from_slice(&buffer)
-            .map_err(|err| Error::Analyzer(format!("JSON 解析に失敗しました: {err}")))?;
+            .map_err(|err| Error::Analyzer(format!("failed to parse JSON: {err}")))?;
         Ok(message)
     }
 }
@@ -1115,7 +1110,7 @@ while True:
         match error {
             Error::Config(message) => {
                 assert!(
-                    message.contains("Windows 環境で実行するには"),
+                    message.contains("Windows environment"),
                     "unexpected message: {message}"
                 );
             }

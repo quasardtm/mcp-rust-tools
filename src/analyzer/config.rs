@@ -42,13 +42,13 @@ impl AnalyzerConfig {
     pub fn validate(mut self) -> Result<Self> {
         if !self.workspace_root.exists() {
             return Err(Error::Config(format!(
-                "ワークスペースが存在しません: {}",
+                "workspace does not exist: {}",
                 self.workspace_root.display()
             )));
         }
         if !self.workspace_root.is_dir() {
             return Err(Error::Config(format!(
-                "ワークスペースはディレクトリである必要があります: {}",
+                "workspace must be a directory: {}",
                 self.workspace_root.display()
             )));
         }
@@ -104,7 +104,7 @@ impl ToolchainConfig {
             self.channel = Some(channel);
         } else {
             return Err(Error::Config(
-                "rust-toolchain.toml に channel が見つかりません".into(),
+                "rust-toolchain.toml does not contain a channel entry".into(),
             ));
         }
 
@@ -219,13 +219,13 @@ fn validate_command_path(path: &Path, require_executable: bool) -> Result<()> {
     }
     if !path.exists() {
         return Err(Error::Config(format!(
-            "指定されたコマンドが存在しません: {}",
+            "specified command does not exist: {}",
             path.display()
         )));
     }
     if require_executable && !is_executable(path) {
         return Err(Error::Config(format!(
-            "指定されたコマンドに実行権限がありません: {}",
+            "specified command is not executable: {}",
             path.display()
         )));
     }
@@ -257,7 +257,7 @@ fn resolve_with_rustup(
         && let Err(err) = query_rust_analyzer_path(command_path, &working_dir)
     {
         return Err(Error::Config(format!(
-            "rustup which rust-analyzer の実行に失敗しました: {err}"
+            "failed to run `rustup which rust-analyzer`: {err}"
         )));
     }
 
@@ -265,9 +265,7 @@ fn resolve_with_rustup(
         if let Some(err) = rustup_error {
             return Err(err);
         }
-        return Err(Error::Config(
-            "使用する toolchain を特定できませんでした".into(),
-        ));
+        return Err(Error::Config("failed to determine toolchain to use".into()));
     }
 
     Ok(config)
@@ -281,18 +279,18 @@ fn query_active_toolchain(command_path: &Path, working_dir: &Path) -> Result<Str
         .output()
         .map_err(|err| {
             Error::Config(format!(
-                "`rustup show active-toolchain` の実行に失敗しました: {err}"
+                "failed to run `rustup show active-toolchain`: {err}"
             ))
         })?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(Error::Config(format!(
-            "`rustup show active-toolchain` が失敗しました: {stderr}"
+            "`rustup show active-toolchain` exited with error: {stderr}"
         )));
     }
     let stdout = String::from_utf8(output.stdout).map_err(|err| {
         Error::Config(format!(
-            "`rustup show active-toolchain` の出力が UTF-8 ではありません: {err}"
+            "`rustup show active-toolchain` produced non UTF-8 output: {err}"
         ))
     })?;
     stdout
@@ -310,7 +308,7 @@ fn query_active_toolchain(command_path: &Path, working_dir: &Path) -> Result<Str
         })
         .ok_or_else(|| {
             Error::Config(
-                "`rustup show active-toolchain` の出力から toolchain を解析できませんでした".into(),
+                "failed to parse toolchain from `rustup show active-toolchain` output".into(),
             )
         })
 }
@@ -322,25 +320,23 @@ fn query_rust_analyzer_path(command_path: &Path, working_dir: &Path) -> Result<P
         .current_dir(working_dir)
         .output()
         .map_err(|err| {
-            Error::Config(format!(
-                "`rustup which rust-analyzer` の実行に失敗しました: {err}"
-            ))
+            Error::Config(format!("failed to run `rustup which rust-analyzer`: {err}"))
         })?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(Error::Config(format!(
-            "`rustup which rust-analyzer` が失敗しました: {stderr}"
+            "`rustup which rust-analyzer` exited with error: {stderr}"
         )));
     }
     let stdout = String::from_utf8(output.stdout).map_err(|err| {
         Error::Config(format!(
-            "`rustup which rust-analyzer` の出力が UTF-8 ではありません: {err}"
+            "`rustup which rust-analyzer` produced non UTF-8 output: {err}"
         ))
     })?;
     let path = stdout.trim();
     if path.is_empty() {
         return Err(Error::Config(
-            "`rustup which rust-analyzer` の出力が空でした".into(),
+            "`rustup which rust-analyzer` returned an empty path".into(),
         ));
     }
     Ok(PathBuf::from(path))
@@ -355,13 +351,13 @@ fn resolve_environment_from_env() -> Result<ExecutionEnvironment> {
                 "wsl" => Ok(ExecutionEnvironment::Wsl),
                 "windows" => Ok(ExecutionEnvironment::Windows),
                 _ => Err(Error::Config(format!(
-                    "環境変数 {ENV_RA_ENV} の値が不正です: {value}"
+                    "environment variable {ENV_RA_ENV} is invalid: {value}"
                 ))),
             }
         }
         Err(env::VarError::NotPresent) => Ok(detect_execution_environment_auto()),
         Err(env::VarError::NotUnicode(_)) => Err(Error::Config(format!(
-            "環境変数 {ENV_RA_ENV} に非 UTF-8 の値が含まれています"
+            "environment variable {ENV_RA_ENV} contains non UTF-8 data"
         ))),
     }
 }
@@ -398,7 +394,7 @@ fn resolve_strategy_from_env(environment: ExecutionEnvironment) -> Result<Launch
         Err(env::VarError::NotPresent) => String::new(),
         Err(env::VarError::NotUnicode(_)) => {
             return Err(Error::Config(format!(
-                "環境変数 {ENV_RA_STRATEGY} に非 UTF-8 の値が含まれています"
+                "environment variable {ENV_RA_STRATEGY} contains non UTF-8 data"
             )));
         }
     };
@@ -410,7 +406,7 @@ fn resolve_strategy_from_env(environment: ExecutionEnvironment) -> Result<Launch
                     let trimmed = value.trim();
                     if trimmed.is_empty() {
                         return Err(Error::Config(format!(
-                            "環境変数 {ENV_RUSTUP_PATH} の値が空です"
+                            "environment variable {ENV_RUSTUP_PATH} is empty"
                         )));
                     }
                     PathBuf::from(trimmed)
@@ -418,7 +414,7 @@ fn resolve_strategy_from_env(environment: ExecutionEnvironment) -> Result<Launch
                 Err(env::VarError::NotPresent) => default_rustup_command(environment),
                 Err(env::VarError::NotUnicode(_)) => {
                     return Err(Error::Config(format!(
-                        "環境変数 {ENV_RUSTUP_PATH} に非 UTF-8 の値が含まれています"
+                        "environment variable {ENV_RUSTUP_PATH} contains non UTF-8 data"
                     )));
                 }
             };
@@ -432,19 +428,19 @@ fn resolve_strategy_from_env(environment: ExecutionEnvironment) -> Result<Launch
                     let trimmed = value.trim();
                     if trimmed.is_empty() {
                         return Err(Error::Config(format!(
-                            "環境変数 {ENV_DIRECT_PATH} の値が空です"
+                            "environment variable {ENV_DIRECT_PATH} is empty"
                         )));
                     }
                     PathBuf::from(trimmed)
                 }
                 Err(env::VarError::NotPresent) => {
                     return Err(Error::Config(format!(
-                        "環境変数 {ENV_DIRECT_PATH} が設定されていません"
+                        "environment variable {ENV_DIRECT_PATH} is not set"
                     )));
                 }
                 Err(env::VarError::NotUnicode(_)) => {
                     return Err(Error::Config(format!(
-                        "環境変数 {ENV_DIRECT_PATH} に非 UTF-8 の値が含まれています"
+                        "environment variable {ENV_DIRECT_PATH} contains non UTF-8 data"
                     )));
                 }
             };
@@ -453,7 +449,7 @@ fn resolve_strategy_from_env(environment: ExecutionEnvironment) -> Result<Launch
             })
         }
         _ => Err(Error::Config(format!(
-            "環境変数 {ENV_RA_STRATEGY} の値が不正です: {strategy_value}"
+            "environment variable {ENV_RA_STRATEGY} is invalid: {strategy_value}"
         ))),
     }
 }
@@ -496,16 +492,13 @@ impl RustToolchainSpec {
         if !path.exists() {
             return Ok(None);
         }
-        let content = fs::read_to_string(&path).map_err(|err| {
-            Error::Config(format!(
-                "rust-toolchain.toml の読み込みに失敗しました: {err}"
-            ))
-        })?;
-        let value: toml::Value = content.parse().map_err(|err| {
-            Error::Config(format!("rust-toolchain.toml のパースに失敗しました: {err}"))
-        })?;
+        let content = fs::read_to_string(&path)
+            .map_err(|err| Error::Config(format!("failed to read rust-toolchain.toml: {err}")))?;
+        let value: toml::Value = content
+            .parse()
+            .map_err(|err| Error::Config(format!("failed to parse rust-toolchain.toml: {err}")))?;
         let toolchain_value = value.get("toolchain").ok_or_else(|| {
-            Error::Config("rust-toolchain.toml に [toolchain] セクションが存在しません".into())
+            Error::Config("rust-toolchain.toml does not contain a [toolchain] section".into())
         })?;
         match toolchain_value {
             toml::Value::Table(table) => Ok(Some(Self::from_table(table))),
@@ -513,7 +506,7 @@ impl RustToolchainSpec {
                 channel: Some(channel.trim().to_string()),
             })),
             _ => Err(Error::Config(
-                "rust-toolchain.toml の toolchain セクションの形式が不正です".into(),
+                "rust-toolchain.toml has an invalid toolchain section format".into(),
             )),
         }
     }

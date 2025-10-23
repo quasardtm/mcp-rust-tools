@@ -30,7 +30,7 @@ async fn main() -> ToolResult<()> {
         file_path
             .to_str()
             .ok_or_else(|| {
-                mcp_rust_tools::Error::Config("URI に非 UTF-8 文字が含まれています".into())
+                mcp_rust_tools::Error::Config("URI contains non UTF-8 characters".into())
             })?
             .to_string()
     } else {
@@ -41,7 +41,7 @@ async fn main() -> ToolResult<()> {
         };
         let uri = lsp_types::Url::from_file_path(&abs_path).map_err(|_| {
             mcp_rust_tools::Error::Config(format!(
-                "ファイルパスを URI に変換できません: {}",
+                "failed to convert file path to URI: {}",
                 abs_path.display()
             ))
         })?;

@@ -53,7 +53,7 @@ impl McpServer {
     fn convert_path(input: &ResolvePathInput) -> Result<String, String> {
         let trimmed = input.input.trim();
         if trimmed.is_empty() {
-            return Err("入力パスが空です".to_string());
+            return Err("input path is empty".to_string());
         }
         match input.direction {
             ResolvePathDirection::ToWsl => Self::convert_to_wsl(trimmed),
@@ -76,14 +76,14 @@ impl McpServer {
         let path = Path::new(input);
         windows_to_wsl(path)
             .map(|converted| converted.to_string_lossy().into_owned())
-            .ok_or_else(|| format!("WSL 形式へ変換できませんでした: {input}"))
+            .ok_or_else(|| format!("failed to convert to WSL path: {input}"))
     }
 
     fn convert_to_windows(input: &str) -> Result<String, String> {
         let path = Path::new(input);
         wsl_to_windows(path)
             .map(|converted| converted.to_string_lossy().into_owned())
-            .ok_or_else(|| format!("Windows 形式へ変換できませんでした: {input}"))
+            .ok_or_else(|| format!("failed to convert to Windows path: {input}"))
     }
 
     fn looks_like_wsl(input: &str) -> bool {
@@ -113,11 +113,12 @@ impl McpServer {
 
     /// MCP サーバーを起動する（標準入出力）。
     pub async fn run_stdio(self) -> crate::Result<()> {
-        let service = self.serve(stdio()).await.map_err(|err| {
-            crate::Error::Internal(format!("MCP サーバー起動に失敗しました: {err}"))
-        })?;
+        let service = self
+            .serve(stdio())
+            .await
+            .map_err(|err| crate::Error::Internal(format!("failed to start MCP server: {err}")))?;
         service.waiting().await.map_err(|err| {
-            crate::Error::Internal(format!("MCP サーバー待機中に失敗しました: {err}"))
+            crate::Error::Internal(format!("failed while waiting for MCP server: {err}"))
         })?;
         Ok(())
     }
@@ -135,10 +136,7 @@ impl McpServer {
         }
         let params = input.to_lsp_params();
         let raw = serde_json::to_value(&params).map_err(|err| {
-            McpError::internal_error(
-                format!("パラメータのシリアライズに失敗しました: {err}"),
-                None,
-            )
+            McpError::internal_error(format!("failed to serialize parameters: {err}"), None)
         })?;
         let analyzer = self.analyzer.lock().await;
         let locations: Vec<Location> = analyzer
@@ -146,7 +144,7 @@ impl McpServer {
             .await
             .map_err(|err| McpError::internal_error(err.to_string(), None))?;
         let output = if locations.is_empty() {
-            "定義が見つかりません".to_string()
+            "No definitions found".to_string()
         } else {
             Self::format_locations(&locations)
         };
@@ -166,10 +164,7 @@ impl McpServer {
         }
         let params = input.to_lsp_params();
         let raw = serde_json::to_value(&params).map_err(|err| {
-            McpError::internal_error(
-                format!("パラメータのシリアライズに失敗しました: {err}"),
-                None,
-            )
+            McpError::internal_error(format!("failed to serialize parameters: {err}"), None)
         })?;
         let analyzer = self.analyzer.lock().await;
         let locations: Vec<Location> = analyzer
@@ -177,7 +172,7 @@ impl McpServer {
             .await
             .map_err(|err| McpError::internal_error(err.to_string(), None))?;
         let output = if locations.is_empty() {
-            "参照は見つかりませんでした".to_string()
+            "No references found".to_string()
         } else {
             Self::format_locations(&locations)
         };
@@ -197,10 +192,7 @@ impl McpServer {
         }
         let params = input.to_lsp_params();
         let raw = serde_json::to_value(&params).map_err(|err| {
-            McpError::internal_error(
-                format!("パラメータのシリアライズに失敗しました: {err}"),
-                None,
-            )
+            McpError::internal_error(format!("failed to serialize parameters: {err}"), None)
         })?;
         let analyzer = self.analyzer.lock().await;
         let hover: Option<Hover> = analyzer
@@ -213,7 +205,7 @@ impl McpServer {
                 HoverContents::String(text) => Content::text(text),
                 HoverContents::Strings(list) => Content::text(list.join("\n")),
             },
-            None => Content::text("hover 情報は取得できませんでした"),
+            None => Content::text("No hover information available"),
         };
         Ok(CallToolResult::success(vec![content]))
     }
@@ -249,7 +241,7 @@ impl McpServer {
             .map_err(|err| McpError::internal_error(err.to_string(), None))?;
         drop(session);
         Ok(CallToolResult::success(vec![Content::text(
-            "rust-analyzer を再起動しました",
+            "rust-analyzer has been restarted",
         )]))
     }
 }
@@ -393,7 +385,7 @@ mod tests {
             direction: ResolvePathDirection::Auto,
         };
         let error = McpServer::convert_path(&input).expect_err("conversion should fail");
-        assert!(error.contains("変換できません"));
+        assert!(error.contains("convert"));
     }
 
     #[test]
@@ -405,9 +397,9 @@ mod tests {
 
     #[test]
     fn resolve_path_payload_marks_error() {
-        let payload = McpServer::build_resolve_path_payload(Err("失敗".into()));
+        let payload = McpServer::build_resolve_path_payload(Err("failed".into()));
         assert_eq!(payload["status"], Value::String("error".into()));
-        assert_eq!(payload["message"], Value::String("失敗".into()));
+        assert_eq!(payload["message"], Value::String("failed".into()));
     }
 
     #[tokio::test]
@@ -462,7 +454,9 @@ mod tests {
             .expect("reload");
         assert_eq!(
             result.content,
-            vec![Content::text("rust-analyzer を再起動しました".to_string())]
+            vec![Content::text(
+                "rust-analyzer has been restarted".to_string()
+            )]
         );
         server.shutdown().await.expect("shutdown");
     }

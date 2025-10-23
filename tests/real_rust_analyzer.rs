@@ -139,7 +139,7 @@ components = ["rust-analyzer"]
 
     let uri = format!("file://{}", workspace_root.join("src/lib.rs").display());
     let rustup_path = which::which("rustup.exe")
-        .map_err(|err| Error::Config(format!("rustup.exe の場所を解決できません: {err}")))?;
+        .map_err(|err| Error::Config(format!("failed to locate rustup.exe: {err}")))?;
     let config = AnalyzerConfig {
         workspace_root: workspace_root.clone(),
         toolchain: ToolchainConfig {
