@@ -15,12 +15,12 @@ pub type Result<T> = std::result::Result<T, crate::Error>;
 #[derive(thiserror::Error, Debug)]
 pub enum Error {
     /// 設定値が不足または無効な場合。
-    #[error("設定エラー: {0}")]
+    #[error("configuration error: {0}")]
     Config(String),
     /// AnalyzerSession まわりで発生する汎用エラー。
-    #[error("analyzer エラー: {0}")]
+    #[error("analyzer error: {0}")]
     Analyzer(String),
     /// 予期せぬ内部エラー。
-    #[error("内部エラー: {0}")]
+    #[error("internal error: {0}")]
     Internal(String),
 }
